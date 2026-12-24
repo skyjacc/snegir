@@ -54,6 +54,46 @@ void SNTouchStop(void) {
     devices = NULL;
 }
 
+static CFMutableArrayRef actuators;
+
+static void openActuators(void) {
+    CFArrayRef (*list)(void) = multitouch("MTDeviceCreateList");
+    int (*number)(Device, uint64_t *) = multitouch("MTDeviceGetDeviceID");
+    CFTypeRef (*create)(uint64_t) = multitouch("MTActuatorCreateFromDeviceID");
+    int (*open)(CFTypeRef) = multitouch("MTActuatorOpen");
+    if (actuators) CFRelease(actuators);
+    actuators = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    CFArrayRef all = list && number && create && open ? list() : NULL;
+    if (!all) return;
+    for (CFIndex i = 0; i < CFArrayGetCount(all); i++) {
+        uint64_t id = 0;
+        if (number((Device)CFArrayGetValueAtIndex(all, i), &id) != 0) continue;
+        CFTypeRef a = create(id);
+        if (!a) continue;
+        if (open(a) == 0) CFArrayAppendValue(actuators, a);
+        CFRelease(a);
+    }
+    CFRelease(all);
+}
+
+static bool knock(int32_t strength) {
+    int (*actuate)(CFTypeRef, int32_t, uint32_t, float, float) = multitouch("MTActuatorActuate");
+    bool done = false;
+    for (CFIndex i = 0; actuate && actuators && i < CFArrayGetCount(actuators); i++)
+        if (actuate(CFArrayGetValueAtIndex(actuators, i), strength, 0, 0, 0) == 0) done = true;
+    return done;
+}
+
+// Always called from the same queue. After sleep, or with another trackpad, they have to be opened anew.
+bool SNTick(int32_t strength) {
+    static CFAbsoluteTime tried;
+    if (knock(strength)) return true;
+    if (CFAbsoluteTimeGetCurrent() - tried < 5) return false;
+    tried = CFAbsoluteTimeGetCurrent();
+    openActuators();
+    return knock(strength);
+}
+
 static void *displayServices(const char *name) {
     static void *lib;
     if (!lib) lib = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_NOW);

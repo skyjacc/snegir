@@ -280,12 +280,14 @@ struct Settings: Codable {
 
     var trigger: Trigger = .rightCommand
     var showPad = true
+    var haptics = true
     var layouts: [Layout] = [.standard]
     var shapes: [Shape] = []            // shapes the user has taught
 
     var notchHover = true
     var notchLive = true
     var notices = true
+    var calendar = true
     var notes = ""
     var shelf: [String] = []
 
@@ -296,6 +298,7 @@ struct Settings: Codable {
 
     var doubleCommand = true
     var historyLimit = 200
+    var readImages = true
 }
 
 final class Store: ObservableObject {

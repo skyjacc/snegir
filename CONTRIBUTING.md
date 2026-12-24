@@ -19,7 +19,7 @@ swift build -c release
 ./build.sh && open Snegir.app      # the real app
 ```
 
-A rebuilt app loses its Accessibility permission. `tccutil reset Accessibility app.snegir.mac` clears the old entry, then turn it on again.
+A rebuilt app loses its Accessibility permission. Press **Fix** in Snegir's settings, or run `tccutil reset Accessibility app.snegir.mac`, then turn it on again.
 
 Please keep in mind:
 
@@ -34,11 +34,15 @@ Please keep in mind:
 | File | What |
 |---|---|
 | `Pad.swift`, `Gesture.swift` | Trackpad remote, input thread, shape recognition |
-| `Notch.swift`, `Notices.swift`, `Live.swift` | Notch, notifications, music and timer |
+| `Haptic.swift` | Taps of the trackpad under the finger |
+| `Notch.swift`, `Notices.swift`, `Live.swift` | Notch, shelf and AirDrop, notifications, music and timer |
+| `Agenda.swift` | Meetings from the calendar |
 | `Side.swift`, `LevelKeys.swift` | Volume and brightness bar |
 | `Windows.swift` | Snapping and dragging |
 | `Clipboard.swift` | History and transforms |
+| `Reading.swift` | Words in copied pictures |
 | `Model.swift`, `Actions.swift` | Settings and what actions do |
+| `SettingsView.swift` | Settings window and the permission |
 | `Language.swift`, `Languages/` | Translations |
 | `SelfTest.swift` | Tests, screenshots, benchmarks |
 

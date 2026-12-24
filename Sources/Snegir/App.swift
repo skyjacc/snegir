@@ -14,13 +14,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     let clips = ClipPanel()
     private var item: NSStatusItem?
     private var menuLanguage = ""
-    private var window: NSWindow?
+    private(set) var window: NSWindow?
     private var touching = false
     private var timer: Timer?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         AppDelegate.shared = self
         _ = Store.shared // sets the language
+        Access.shared.remember()
         // A program that does not answer must not hold us up for the default six seconds.
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.25)
         Run.openClipboard = { [weak self] in self?.clips.toggle() }
@@ -42,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             UserDefaults.standard.set(true, forKey: first)
             openSettings()
         }
+        Access.shared.goOn()
     }
 
     func applicationWillTerminate(_ n: Notification) {
@@ -57,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private func checkAccess() {
         let ok = AXIsProcessTrusted()
         if Access.shared.accessibility != ok { Access.shared.accessibility = ok }
+        if ok { Access.shared.granted() }
         Notices.shared.watcher.check(Store.shared.s.notch && Store.shared.s.notices)
         if ok != tap.running { if ok { apply() } else { tap.stop() } }
     }
@@ -73,7 +76,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if s.notch { notch.start() } else { notch.stop() }
         Notices.shared.watcher.check(s.notch && s.notices)
         if !s.notices { Notices.shared.clear() }
-        if s.clipboard { ClipStore.shared.start() } else { ClipStore.shared.stop() }
+        Agenda.shared.check(s.notch && s.calendar)
+        if s.clipboard { ClipStore.shared.start(); ClipStore.shared.readPictures() } else { ClipStore.shared.stop() }
 
         var keys: [(KeyCombo, () -> Void)] = []
         if s.windows { for (snap, k) in s.hotkeys { keys.append((k, { WindowMover.snapFront(snap) })) } }
@@ -122,7 +126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             m.addItem(i)
         }
         if !AXIsProcessTrusted() {
-            add(tr("Дать доступ…"), #selector(askAccess))
+            if Access.shared.outdated { add(tr("Починить доступ…"), #selector(repairAccess)) } else { add(tr("Дать доступ…"), #selector(askAccess)) }
             m.addItem(.separator())
         }
         add(tr("Трекпад"), #selector(flipPad), on: s.pad)
@@ -138,6 +142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     @objc private func askAccess() { Access.shared.ask() }
+    @objc private func repairAccess() { Access.shared.repair() }
     @objc private func flipPad() { Store.shared.s.pad.toggle() }
     @objc private func flipNotch() { Store.shared.s.notch.toggle() }
     @objc private func flipWindows() { Store.shared.s.windows.toggle() }
@@ -181,6 +186,11 @@ enum Main {
     static let delegate = AppDelegate()
     static func main() {
         if CommandLine.arguments.contains("--selftest") { exit(SelfTest.run() ? 0 : 1) }
+        if let i = CommandLine.arguments.firstIndex(of: "--read"), CommandLine.arguments.count > i + 1 {
+            alarm(60) // ends by itself even when Snegir has quit meanwhile
+            FileHandle.standardOutput.write(Data(Reading.read(CommandLine.arguments[i + 1]).utf8))
+            return
+        }
         let app = NSApplication.shared
         if CommandLine.arguments.contains("--noticecheck") { app.setActivationPolicy(.accessory); NoticeCheck.run(); return }
         if let i = CommandLine.arguments.firstIndex(of: "--shots"), CommandLine.arguments.count > i + 1 {

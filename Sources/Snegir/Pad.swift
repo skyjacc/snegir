@@ -330,6 +330,7 @@ final class PadEngine {
             let v = max(0, min(1, old + Float(d * 1.25)))
             state.levels[s] = v
             guard v != old else { return }
+            if let k = Haptic.mark(from: old, to: v) { Haptic.tick(k) }
             Levels.set(s, v)
             if edge(zone) != nil { side.set(s, v) } else if !Store.shared.s.showPad { NotchState.shared.flash(icon: s.icon, level: Double(v)) }
         } else {
@@ -337,6 +338,7 @@ final class PadEngine {
             let step = s == .scroll ? 0.02 : 0.11
             while abs(carry) >= step {
                 Run.step(s, up: carry > 0)
+                if s != .scroll { Haptic.tick(.step) }
                 carry -= carry > 0 ? step : -step
             }
         }
@@ -369,6 +371,7 @@ final class PadEngine {
     private func fire(_ act: Act) {
         guard act != .none else { return }
         state.message = (act.icon, act.title)
+        Haptic.tick(.end)
         Run.act(act)
         readLevels()
     }

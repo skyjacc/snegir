@@ -49,6 +49,9 @@ for i in {1..20}; do pgrep -xq Snegir || break; sleep 0.25; done
 rm -rf "$app"
 # The permission belongs to the old build. Without this it looks granted but does not work.
 tccutil reset Accessibility app.snegir.mac >/dev/null 2>&1 || true
+# The entry is gone already, so Snegir need not offer to remove it.
+defaults delete app.snegir.mac accessBuild >/dev/null 2>&1 || true
+defaults write app.snegir.mac seenBuild installed
 cp -R "$src/Snegir.app" "$app"
 open "$app"
 say "Done: $app"

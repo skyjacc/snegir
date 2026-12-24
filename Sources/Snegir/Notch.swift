@@ -38,6 +38,11 @@ final class NotchState: ObservableObject {
     @Published var size = CGSize(width: 190, height: 32)
     @Published var hasNotch = false
     @Published var dropping = false
+    /// The files being dragged are over the AirDrop half.
+    @Published var overAirDrop = false
+    static let airDropWidth: CGFloat = 190
+    /// In the open notch, counted from its top left corner.
+    static func isAirDrop(_ p: CGPoint) -> Bool { p.x > NotchView.openSize.width - 18 - airDropWidth - 5 }
     /// Open just enough to read one notification.
     @Published var peek = false
     /// Being drawn as a picture, which can't hold a place to drop files.
@@ -137,6 +142,10 @@ final class NotchController {
         let small = CGRect(x: s.frame.midX - state.size.width / 2 - wings.left, y: s.frame.maxY - state.size.height, width: state.size.width + wings.left + wings.right, height: state.size.height + 2)
         if state.open {
             let o = state.openSize
+            if state.dropping {
+                let over = NotchState.isAirDrop(CGPoint(x: p.x - (s.frame.midX - o.width / 2), y: s.frame.maxY - p.y))
+                if state.overAirDrop != over { state.overAirDrop = over }
+            }
             // A card is narrower than the line it grew from, so the ends of that line still count.
             let w = state.peek ? max(o.width, state.size.width + 2 * NotchState.noticeWings.right) : o.width
             let big = CGRect(x: s.frame.midX - w / 2, y: s.frame.maxY - o.height, width: w, height: o.height + 2).insetBy(dx: -14, dy: -14)
@@ -166,6 +175,7 @@ final class NotchController {
         guard running, !state.open else { return }
         panel?.ignoresMouseEvents = false
         state.peek = !whole && Notices.shared.fresh != nil
+        Agenda.shared.check(Store.shared.s.calendar)
         withAnimation(.spring(response: 0.34, dampingFraction: 0.8)) { state.open = true }
     }
 
@@ -177,6 +187,7 @@ final class NotchController {
 
     func hide() {
         closing = nil
+        state.overAirDrop = false
         dragCount = NSPasteboard(name: .drag).changeCount
         panel?.ignoresMouseEvents = true
         panel?.makeFirstResponder(nil)
@@ -219,21 +230,23 @@ struct NotchView: View {
     @ObservedObject var awake = Awake.shared
     @ObservedObject var store = Store.shared
     @ObservedObject var notices = Notices.shared
+    @ObservedObject var agenda = Agenda.shared
     @Environment(\.accessibilityReduceTransparency) private var solid
 
-    private enum Live: Equatable { case none, flash, notice, timer, music, awake }
+    private enum Live: Equatable { case none, flash, notice, timer, meeting, music, awake }
     private var live: Live {
         if state.flash != nil { return .flash }
         if notices.fresh != nil { return .notice }
         guard store.s.notchLive else { return .none }
         if timer.active { return .timer }
+        if agenda.soon != nil { return .meeting }
         if music.track?.playing == true { return .music }
         return awake.on ? .awake : .none
     }
     private var wing: (left: CGFloat, right: CGFloat) {
         switch live {
         case .none: (0, 0)
-        case .flash, .timer: (86, 86)
+        case .flash, .timer, .meeting: (86, 86)
         case .notice: NotchState.noticeWings
         case .music, .awake: (42, 42)
         }
@@ -283,6 +296,7 @@ struct NotchView: View {
                 switch live {
                 case .flash: Image(systemName: state.flash?.icon ?? "").foregroundStyle(.white)
                 case .timer: Image(systemName: timer.paused == nil ? "timer" : "pause.fill").foregroundStyle(Look.pearl)
+                case .meeting: Image(systemName: "calendar").foregroundStyle(Look.pearl)
                 case .music:
                     if let i = music.art { Image(nsImage: i).resizable().scaledToFill().frame(width: 20, height: 20).clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous)) } else if let i = music.icon { Image(nsImage: i).resizable().frame(width: 20, height: 20) } else { Image(systemName: "music.note") }
                 case .notice: if let n = notices.fresh { NoticeIcon(app: n.app, size: 20) }
@@ -305,6 +319,8 @@ struct NotchView: View {
                     TimelineView(.periodic(from: .now, by: 1)) { c in
                         Text(Countdown.text(timer.remaining(c.date))).monospacedDigit()
                     }
+                case .meeting:
+                    if let m = agenda.soon { TimelineView(.periodic(from: m.start.addingTimeInterval(-Agenda.notice), by: 60)) { c in Text(tr("\(Agenda.minutes(to: m, now: c.date)) мин")).monospacedDigit() } }
                 case .music: Bars()
                 case .notice:
                     if let n = notices.fresh {
@@ -419,9 +435,10 @@ private struct OpenNotch: View {
         }
         .foregroundStyle(Look.snow)
         .frame(width: NotchView.openSize.width, height: NotchView.openSize.height)
-        .modifier(Dropping(on: !state.still) { urls in
+        .modifier(Dropping(on: !state.still) { urls, place in
             let paths = urls.filter(\.isFileURL).map(\.path)
             guard !paths.isEmpty else { return false }
+            if NotchState.isAirDrop(place) { AirDrop.send(paths); return true }
             store.s.shelf = (paths + store.s.shelf.filter { !paths.contains($0) }).prefix(30).map { $0 }
             state.tab = .shelf
             return true
@@ -431,10 +448,100 @@ private struct OpenNotch: View {
 
 private struct Dropping: ViewModifier {
     var on: Bool
-    var take: ([URL]) -> Bool
-    init(on: Bool, take: @escaping ([URL]) -> Bool) { self.on = on; self.take = take }
+    var take: ([URL], CGPoint) -> Bool
+    init(on: Bool, take: @escaping ([URL], CGPoint) -> Bool) { self.on = on; self.take = take }
     func body(content: Content) -> some View {
-        if on { content.dropDestination(for: URL.self) { urls, _ in take(urls) } isTargeted: { NotchState.shared.dropping = $0 } } else { content }
+        if on { content.dropDestination(for: URL.self) { urls, place in take(urls, place) } isTargeted: { NotchState.shared.dropping = $0 } } else { content }
+    }
+}
+
+final class AirDrop: NSObject, NSSharingServiceDelegate {
+    private static let shared = AirDrop()
+    private var service: NSSharingService?
+    private var hidden: NSWindow?
+    private var before: NSRunningApplication?
+
+    /// Opens the system's own window with the people nearby.
+    static func send(_ paths: [String]) {
+        let files = paths.filter(FileManager.default.fileExists).map { URL(fileURLWithPath: $0) }
+        NotchState.shared.close()
+        guard let s = NSSharingService(named: .sendViaAirDrop), !files.isEmpty, s.canPerform(withItems: files) else {
+            NotchState.shared.flash(icon: "exclamationmark.triangle.fill", text: tr("Не вышло"), seconds: 3)
+            return
+        }
+        shared.finish()
+        shared.start(s, AppDelegate.shared?.window)
+        s.perform(withItems: files)
+    }
+
+    /// AirDrop brings Snegir to the front, and settings left open in the background would come along.
+    func start(_ s: NSSharingService, _ settings: NSWindow?) {
+        s.delegate = self
+        service = s // it has to stay while its window is open
+        guard !NSApp.isActive else { return }
+        before = NSWorkspace.shared.frontmostApplication
+        if let settings, settings.isVisible { hidden = settings; settings.orderOut(nil) }
+    }
+
+    func finish() {
+        if let hidden, !hidden.isVisible { hidden.orderBack(nil) } // it may have been opened again meanwhile
+        if NSApp.isActive { before?.activate() }
+        hidden = nil; before = nil; service = nil
+    }
+
+    func sharingService(_ s: NSSharingService, didShareItems items: [Any]) { finish() }
+    func sharingService(_ s: NSSharingService, didFailToShareItems items: [Any], error: Error) { finish() } // also when cancelled
+}
+
+/// The date, and under it what comes next.
+private struct TodayColumn: View {
+    @ObservedObject var store = Store.shared
+    @ObservedObject var agenda = Agenda.shared
+    var body: some View {
+        TimelineView(.everyMinute) { c in
+            if store.s.calendar, agenda.allowed { list(c.date).frame(width: 196) } else { date(c.date).frame(width: 128) }
+        }
+        .environment(\.locale, Language.locale)
+    }
+
+    private func date(_ d: Date) -> some View {
+        VStack(spacing: 0) {
+            Text(d, format: .dateTime.weekday(.wide)).font(.system(size: 13)).foregroundStyle(Look.fog)
+            Text(d, format: .dateTime.day()).font(.system(size: 52, weight: .bold)).foregroundStyle(Look.pearl)
+            Text(d, format: .dateTime.month(.wide)).font(.system(size: 13)).foregroundStyle(Look.fog)
+            if store.s.calendar {
+                Button { agenda.ask() } label: {
+                    Text(tr("Показать встречи")).font(.system(size: 11, weight: .medium)).lineLimit(1).fixedSize().padding(.horizontal, 10).frame(height: 24).background(Capsule().fill(Look.slate)).contentShape(Capsule())
+                }.buttonStyle(.plain).padding(.top, 8)
+            }
+        }
+    }
+
+    private func list(_ d: Date) -> some View {
+        let next = Agenda.upcoming(agenda.meetings, now: d).prefix(2)
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 10) {
+                Text(d, format: .dateTime.day()).font(.system(size: 38, weight: .bold)).foregroundStyle(Look.pearl)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(d, format: .dateTime.weekday(.wide))
+                    Text(d, format: .dateTime.month(.wide))
+                }.font(.system(size: 12)).foregroundStyle(Look.fog)
+            }
+            if next.isEmpty { Text(tr("Сегодня и завтра встреч больше нет")).font(.system(size: 12)).foregroundStyle(Look.fog).fixedSize(horizontal: false, vertical: true) }
+            ForEach(next) { m in
+                Button { NotchState.shared.close(); Agenda.openCalendar() } label: {
+                    HStack(spacing: 8) {
+                        Capsule().fill(m.color.map(Color.init(nsColor:)) ?? Look.pearl).frame(width: 3, height: 30)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(m.title.isEmpty ? tr("Без названия") : m.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                            Text(Agenda.when(m, now: d)).font(.system(size: 11)).monospacedDigit().foregroundStyle(Look.fog)
+                        }
+                        Spacer(minLength: 0)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -481,15 +588,7 @@ private struct HomeTab: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            TimelineView(.everyMinute) { c in
-                VStack(spacing: 0) {
-                    Text(c.date, format: .dateTime.weekday(.wide)).font(.system(size: 13)).foregroundStyle(Look.fog)
-                    Text(c.date, format: .dateTime.day()).font(.system(size: 52, weight: .bold)).foregroundStyle(Look.pearl)
-                    Text(c.date, format: .dateTime.month(.wide)).font(.system(size: 13)).foregroundStyle(Look.fog)
-                }
-                .environment(\.locale, Language.locale)
-            }
-            .frame(width: 110)
+            TodayColumn()
         }
     }
 }
@@ -538,12 +637,10 @@ private struct ShelfTab: View {
     @ObservedObject var state = NotchState.shared
     var body: some View {
         if store.s.shelf.isEmpty || state.dropping {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(state.dropping ? Look.pearl : Look.slate, style: StrokeStyle(lineWidth: 2, dash: [7, 6]))
-                .overlay(VStack(spacing: 6) {
-                    Image(systemName: "tray.and.arrow.down.fill").font(.system(size: 28)).foregroundStyle(state.dropping ? Look.pearl : Look.fog)
-                    Text(tr("Перетащи файлы сюда")).font(.system(size: 15, weight: .medium))
-                })
+            HStack(spacing: 10) {
+                place("tray.and.arrow.down.fill", state.dropping ? tr("На полку") : tr("Перетащи файлы сюда"), state.dropping && !state.overAirDrop)
+                if state.dropping { place("dot.radiowaves.left.and.right", "AirDrop", state.overAirDrop).frame(width: NotchState.airDropWidth) }
+            }
         } else {
             HStack(spacing: 10) {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -562,12 +659,25 @@ private struct ShelfTab: View {
                             }
                             .onDrag { NSItemProvider(contentsOf: url) ?? NSItemProvider() }
                             .onTapGesture(count: 2) { NSWorkspace.shared.open(url) }
+                            .contextMenu { Button(tr("Отправить по AirDrop")) { AirDrop.send([path]) } }
                         }
                     }
                 }
+                VStack(spacing: 10) {
+                Button { AirDrop.send(store.s.shelf) } label: { Image(systemName: "dot.radiowaves.left.and.right") }.buttonStyle(SquareButton(size: 36)).help(tr("Отправить всё по AirDrop")).accessibilityLabel(tr("Отправить всё по AirDrop"))
                 Button { store.s.shelf = [] } label: { Image(systemName: "trash") }.buttonStyle(SquareButton(size: 36)).help(tr("Очистить полку, файлы останутся на месте")).accessibilityLabel(tr("Очистить полку"))
+                }
             }
         }
+    }
+
+    private func place(_ icon: String, _ text: String, _ on: Bool) -> some View {
+        RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .strokeBorder(on ? Look.pearl : Look.slate, style: StrokeStyle(lineWidth: 2, dash: [7, 6]))
+            .overlay(VStack(spacing: 6) {
+                Image(systemName: icon).font(.system(size: 28)).foregroundStyle(on ? Look.pearl : Look.fog)
+                Text(text).font(.system(size: 15, weight: .medium))
+            })
     }
 }
 

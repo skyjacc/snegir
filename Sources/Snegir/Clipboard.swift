@@ -48,11 +48,14 @@ struct Clip: Codable, Identifiable, Equatable {
     var paths: [String] = []
     var image: String?      // file name inside the clips folder
     var size: String?
+    var words: String?      // what is written in the picture; nil until it has been read
     var app = ""
     var date = Date()
     var pinned = false
 
     var title: String { kind == .file ? paths.map { ($0 as NSString).lastPathComponent }.joined(separator: ", ") : kind == .image ? tr("Картинка \(size ?? "")") : text }
+    /// The text to search in and to change.
+    var readable: String { kind == .image ? words ?? "" : text }
     func same(as o: Clip) -> Bool { kind == o.kind && text == o.text && paths == o.paths && kind != .image }
 }
 
@@ -141,6 +144,26 @@ final class ClipStore: ObservableObject {
         let limit = max(20, Store.shared.s.historyLimit)
         while items.count > limit, let i = items.lastIndex(where: { !$0.pinned }) { drop(items.remove(at: i)) }
         save()
+        readPictures()
+    }
+
+    private var reading = false
+    private let quiet = DispatchQueue(label: "app.snegir.reading", qos: .utility)
+
+    /// Reads the text in pictures one after another, the newest first.
+    func readPictures() {
+        guard !reading, timer != nil, Store.shared.s.readImages, let c = items.first(where: { $0.kind == .image && $0.words == nil }), let n = c.image else { return }
+        reading = true
+        let file = folder.appendingPathComponent(n)
+        quiet.async { [weak self] in
+            let words = Reading.words(in: file)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.reading = false
+                if let i = self.items.firstIndex(where: { $0.id == c.id }) { self.items[i].words = words; self.save() }
+                self.readPictures()
+            }
+        }
     }
 
     private func drop(_ c: Clip) {
@@ -185,7 +208,7 @@ final class ClipStore: ObservableObject {
     static func filter(_ items: [Clip], query: String, kind: ClipKind?) -> [Clip] {
         let words = query.lowercased().split(separator: " ")
         let hits = items.filter { c in
-            (kind == nil || c.kind == kind) && words.allSatisfy { c.title.localizedCaseInsensitiveContains($0) || c.app.localizedCaseInsensitiveContains($0) }
+            (kind == nil || c.kind == kind) && words.allSatisfy { c.title.localizedCaseInsensitiveContains($0) || c.readable.localizedCaseInsensitiveContains($0) || c.app.localizedCaseInsensitiveContains($0) }
         }
         return hits.filter(\.pinned) + hits.filter { !$0.pinned }
     }
@@ -288,7 +311,7 @@ final class ClipPanelState: ObservableObject {
 
     var list: [Clip] { ClipStore.filter(ClipStore.shared.items, query: query, kind: kind) }
     var transforms: [(Transform, String)] {
-        guard let t = source?.text else { return [] }
+        guard let t = source?.readable else { return [] }
         return Transform.allCases.compactMap { k in k.apply(t).flatMap { $0 == t ? nil : (k, $0) } }
     }
     var count: Int { source == nil ? list.count : transforms.count }
@@ -346,7 +369,7 @@ final class ClipPanel: NSObject, NSWindowDelegate {
         case kVK_DownArrow: state.index = min(max(0, state.count - 1), state.index + 1)
         case kVK_UpArrow: state.index = max(0, state.index - 1)
         case kVK_Return, kVK_ANSI_KeypadEnter: choose(plain: e.modifierFlags.contains(.shift))
-        case kVK_ANSI_K where cmd: if let c = current, !c.text.isEmpty { state.source = c; state.index = 0 }
+        case kVK_ANSI_K where cmd: if let c = current, !c.readable.isEmpty { state.source = c; state.index = 0 }
         case kVK_ANSI_P where cmd: if let c = current { ClipStore.shared.pin(c) }
         case kVK_Delete where cmd: if let c = current { ClipStore.shared.delete(c); state.index = max(0, min(state.index, state.count - 1)) }
         default:
@@ -367,7 +390,9 @@ final class ClipPanel: NSObject, NSWindowDelegate {
             ClipStore.shared.copy(source, text: state.transforms[state.index].1)
         } else {
             guard state.list.indices.contains(state.index) else { return }
-            ClipStore.shared.copy(state.list[state.index], plain: plain)
+            let c = state.list[state.index]
+            // A picture without its style is the text in it.
+            ClipStore.shared.copy(c, plain: plain, text: plain && c.kind == .image && !c.readable.isEmpty ? c.readable : nil)
         }
         close()
         // Without Accessibility the copy is ready and ⌘V does the rest.
@@ -380,6 +405,7 @@ struct ClipPanelView: View {
     @ObservedObject var store = ClipStore.shared
     var choose: () -> Void
     @FocusState private var focus: Bool
+    private var picture: Bool { state.list.indices.contains(state.index) && state.list[state.index].kind == .image }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -412,7 +438,7 @@ struct ClipPanelView: View {
 
             HStack(spacing: 18) {
                 hint("↩", tr("вставить"))
-                if state.source == nil { hint("⇧↩", tr("без стиля")); hint("⌘K", tr("изменить")); hint("⌘P", tr("закрепить")); hint("⌘⌫", tr("удалить")) } else { hint("⎋", tr("назад")) }
+                if state.source == nil { hint("⇧↩", picture ? tr("только текст") : tr("без стиля")); hint("⌘K", tr("изменить")); hint("⌘P", tr("закрепить")); hint("⌘⌫", tr("удалить")) } else { hint("⎋", tr("назад")) }
                 Spacer()
             }
             .padding(.horizontal, 20).frame(height: 40).background(Look.slate.opacity(0.5))
@@ -478,7 +504,10 @@ struct ClipPanelView: View {
         } else if state.list.indices.contains(state.index) {
             let c = state.list[state.index]
             VStack(alignment: .leading, spacing: 10) {
-                if c.kind == .image { ClipPreview(clip: c, lines: 8).frame(maxHeight: .infinity) } else if c.kind == .color {
+                if c.kind == .image {
+                    ClipPreview(clip: c, lines: 8).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if !c.readable.isEmpty { ScrollView { Text(c.readable.prefix(4000)).font(.system(size: 12)).frame(maxWidth: .infinity, alignment: .leading) }.frame(height: 96) }
+                } else if c.kind == .color {
                     RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color(hex: c.text) ?? .clear).frame(maxHeight: .infinity)
                 } else {
                     ScrollView { Text((c.kind == .file ? c.paths.joined(separator: "\n") : c.text).prefix(4000)).font(.system(size: 13, design: c.kind == .code ? .monospaced : .default)).frame(maxWidth: .infinity, alignment: .leading) }

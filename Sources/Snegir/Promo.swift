@@ -51,6 +51,10 @@ import SwiftUI
         cardSize = n.openSize
         card = image(NotchView(), 4)
         n.peek = false
+        let agenda = Agenda.shared, day = Calendar.current.startOfDay(for: Date())
+        agenda.allowed = true
+        agenda.meetings = [Meeting(id: "1", title: "Call with the team", start: Date().addingTimeInterval(24.5 * 60), end: Date().addingTimeInterval(54.5 * 60), color: .systemOrange),
+                           Meeting(id: "2", title: "Feed the birds", start: day.addingTimeInterval(33 * 3600), end: day.addingTimeInterval(34 * 3600), color: .systemTeal)]
         home = image(NotchView(), 3)
 
         let store = ClipStore.shared

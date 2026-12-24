@@ -20,18 +20,18 @@ Somebody wants a monthly payment for a rectangle that opens under your notch. So
 
 ## What it does
 
-**Trackpad.** Hold right ⌘ and the trackpad becomes a remote. Slide along the edges for volume and brightness, press the buttons at the top, draw a shape to run anything you like. Let go and it is a trackpad again. You can teach it shapes of your own and give every app its own layout.
+**Trackpad.** Hold right ⌘ and the trackpad becomes a remote. Slide along the edges for volume and brightness and feel light taps on the way, press the buttons at the top, draw a shape to run anything you like. Let go and it is a trackpad again. You can teach it shapes of your own and give every app its own layout.
 
-**Notch.** Point at it for music with cover art, a timer, a file shelf, notes and recent clips. Notifications arrive as a quiet line beside the notch and open into a card when you point at them.
+**Notch.** Point at it for music with cover art, your next meetings, a timer, a file shelf, notes and recent clips. Drag files to it to keep them on the shelf or send them with AirDrop at once. Notifications arrive as a quiet line beside the notch and open into a card when you point at them.
 
 **Windows.** Drag to an edge, or press ⌃⌥ with the arrows. Halves, thirds, quarters, the next display. Hold ⌃⌥ to move a window from anywhere.
 
-**Clipboard.** Press ⌘ twice. Search, pin, paste as plain text, or change on the way: format JSON, strip tracking from links, sort lines.
+**Clipboard.** Press ⌘ twice. Search, even for the words inside pictures, pin, paste as plain text, or change on the way: format JSON, strip tracking from links, sort lines.
 
 **Volume and brightness keys** show a slim bar at the side of the screen. Point at it and drag to set an exact percent.
 
 <p align="center">
-  <img src="docs/notch.png" width="57%" alt="The open notch with music and the date">
+  <img src="docs/notch.png" width="57%" alt="The open notch with music, the date and the next meetings">
   <img src="docs/notice.png" width="41%" alt="A notification card in the notch">
 </p>
 <p align="center">
@@ -53,7 +53,7 @@ It downloads the code to the `Snegir` folder in your home folder, builds the app
 
 Then turn Snegir on in System Settings, Privacy & Security, Accessibility. It needs this to see the trackpad key, move windows and paste for you.
 
-To update, paste the same line again and turn the permission on once more: macOS forgets it with each new build.
+To update, paste the same line again and turn the permission on once more: macOS ties it to one build. If you update from the `.dmg`, the switch still looks on but does nothing. Snegir notices that and offers a **Fix** button.
 
 **Without Terminal.** Download the `.dmg` from [Releases](../../releases/latest) and drag Snegir to Applications. The app is not notarized by Apple, so macOS refuses the first time: go to System Settings, Privacy & Security, scroll down and press **Open Anyway**.
 
@@ -73,7 +73,7 @@ By hand it is just as short. Change something in `Sources/Snegir`, then:
 
 ## Privacy
 
-Snegir has no account and no analytics, and it never goes online. Clipboard history stays on your Mac in a folder only your user can open; it is not encrypted. Items marked as passwords and card numbers are skipped. Notifications are kept in memory only.
+Snegir has no account and no analytics, and it never goes online. Clipboard history stays on your Mac in a folder only your user can open; it is not encrypted. Items marked as passwords and card numbers are skipped. Your Mac itself reads the words in copied pictures; you can switch that off. The calendar is only read, and only if you allow it. Notifications are kept in memory only.
 
 ## Good to know
 

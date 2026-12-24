@@ -31,6 +31,9 @@ typedef void (*SNTouchHandler)(const SNTouch *touches, int count);
 int SNTouchStart(SNTouchHandler handler);
 void SNTouchStop(void);
 
+/// One knock of every trackpad that can. False when none did.
+bool SNTick(int32_t strength);
+
 bool SNGetBrightness(float *value);
 bool SNSetBrightness(float value);
 

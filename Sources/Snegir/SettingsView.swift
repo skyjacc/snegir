@@ -44,6 +44,63 @@ final class Access: ObservableObject {
         if let u = URL(string: "x-apple.systempreferences:" + id) { NSWorkspace.shared.open(u) }
     }
 
+    // MARK: After an update
+
+    /// macOS ties the permission to one build. After an update the switch still looks on, but does nothing.
+    @Published private(set) var outdated = false
+    private static let last = "accessBuild", seen = "seenBuild", asking = "askForAccess"
+
+    /// The build that had the permission is known, it is not this one, and this one has none.
+    static func outdated(trusted: Bool, build: String, last: String?) -> Bool { !trusted && last != nil && last != build }
+
+    /// Changes with every build.
+    static let build: String = {
+        var me: SecCode?, still: SecStaticCode?, info: CFDictionary?
+        guard SecCodeCopySelf([], &me) == errSecSuccess, let me, SecCodeCopyStaticCode(me, [], &still) == errSecSuccess, let still,
+              SecCodeCopySigningInformation(still, [], &info) == errSecSuccess, let hash = (info as? [String: Any])?[kSecCodeInfoUnique as String] as? Data else { return "" }
+        return hash.map { String(format: "%02x", $0) }.joined()
+    }()
+
+    func remember() {
+        let d = UserDefaults.standard
+        // Version 1.0 did not write down which build it was.
+        if d.bool(forKey: "launchedBefore"), d.string(forKey: Self.seen) == nil { d.set("1.0", forKey: Self.last) }
+        d.set(Self.build, forKey: Self.seen)
+        outdated = Self.outdated(trusted: accessibility, build: Self.build, last: d.string(forKey: Self.last))
+    }
+
+    func granted() {
+        if outdated { outdated = false }
+        if UserDefaults.standard.string(forKey: Self.last) != Self.build { UserDefaults.standard.set(Self.build, forKey: Self.last) }
+    }
+
+    /// Removes our own dead entry and starts again, which puts a fresh one on the list. Turning it on is up to the person.
+    func repair() {
+        guard let id = Bundle.main.bundleIdentifier, Bundle.main.bundlePath.hasSuffix(".app") else { return ask() }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        p.arguments = ["reset", "Accessibility", id]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return ask() }
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { return ask() }
+        let next = Process()
+        next.executableURL = URL(fileURLWithPath: "/bin/sh")
+        next.arguments = ["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; exec /usr/bin/open \"$2\"", "sh", "\(ProcessInfo.processInfo.processIdentifier)", Bundle.main.bundlePath]
+        guard (try? next.run()) != nil else { return ask() }
+        UserDefaults.standard.removeObject(forKey: Self.last)
+        UserDefaults.standard.set(true, forKey: Self.asking)
+        NSApp.terminate(nil)
+    }
+
+    /// The second half of a repair, after the new start.
+    func goOn() {
+        guard UserDefaults.standard.bool(forKey: Self.asking) else { return }
+        UserDefaults.standard.removeObject(forKey: Self.asking)
+        if !accessibility { ask() }
+    }
+
     /// macOS 15.4 and later may ask each time a program reads the clipboard.
     var clipboardNeedsAllowing: Bool {
         if #available(macOS 15.4, *) { return NSPasteboard.general.accessBehavior != .alwaysAllow && NSPasteboard.general.accessBehavior != .default }
@@ -155,11 +212,11 @@ private struct AccessBanner: View {
             HStack(spacing: 14) {
                 Image(systemName: "hand.raised.fill").font(.system(size: 24))
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(tr("Включи «Универсальный доступ»")).font(.system(size: 14, weight: .semibold))
-                    Text(tr("Без него Снегирь не видит клавишу трекпада, не двигает окна и не нажимает ⌘V за тебя.")).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
+                    Text(access.outdated ? tr("После обновления доступ нужно включить заново") : tr("Включи «Универсальный доступ»")).font(.system(size: 14, weight: .semibold))
+                    Text(access.outdated ? tr("Переключатель может выглядеть включённым, но он от прошлой версии. Снегирь уберёт старую запись и перезапустится, останется включить новую.") : tr("Без него Снегирь не видит клавишу трекпада, не двигает окна и не нажимает ⌘V за тебя.")).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
-                Button(tr("Открыть настройки")) { access.ask() }.buttonStyle(.plain).padding(.horizontal, 14).frame(height: 32)
+                Button(access.outdated ? tr("Починить") : tr("Открыть настройки")) { if access.outdated { access.repair() } else { access.ask() } }.buttonStyle(.plain).padding(.horizontal, 14).frame(height: 32)
                     .background(Capsule().fill(Look.onAccent)).foregroundStyle(Look.accent).font(.system(size: 13, weight: .semibold))
             }
             .padding(16).foregroundStyle(Look.onAccent)
@@ -376,6 +433,8 @@ private struct PadPage: View {
             Divider()
             toggle(tr("Показывать трекпад на экране"), nil, $store.s.showPad)
             Divider()
+            toggle(tr("Вибрация"), tr("Лёгкие толчки под пальцем: каждые 5 %, у края шкалы и когда сработало действие."), $store.s.haptics)
+            Divider()
             ProbeRow()
         }
 
@@ -581,6 +640,7 @@ private struct NotchPage: View {
             Divider()
             toggle(tr("Уведомления в чёлке"), tr("Вместо баннера в углу: строчка у чёлки, под мышкой карточка. В Центре уведомлений всё остаётся. Предупреждения с кнопками по-прежнему показывает macOS."), $store.s.notices)
         }
+        CalendarCard()
         Card(title: tr("Внутри")) {
             ForEach(NotchTab.allCases, id: \.self) { t in
                 HStack(spacing: 12) {
@@ -594,13 +654,28 @@ private struct NotchPage: View {
     }
     private func note(_ t: NotchTab) -> String {
         switch t {
-        case .home: tr("Трек из любой программы и дата")
+        case .home: tr("Трек из любой программы, дата и встречи")
         case .notices: tr("Последние 30, на диск не пишутся")
         case .timer: tr("От 1 минуты до 3 часов, со звуком")
-        case .shelf: tr("Поднеси файлы к чёлке, она откроется")
+        case .shelf: tr("Поднеси файлы к чёлке: на полку или сразу в AirDrop")
         case .notes: tr("Сохраняются сами")
         case .clips: tr("Последние копии, щелчок копирует снова")
         }
+    }
+}
+
+private struct CalendarCard: View {
+    @ObservedObject var store = Store.shared
+    @ObservedObject var agenda = Agenda.shared
+    var body: some View {
+        Card {
+            toggle(tr("Встречи из календаря"), tr("Ближайшие две рядом с датой. За 10 минут до начала чёлка показывает, сколько осталось."), $store.s.calendar)
+            if store.s.calendar, !agenda.allowed {
+                Divider()
+                Row(title: tr("Нужен доступ к календарю"), note: tr("Снегирь только читает его и никуда не отправляет.")) { Button(tr("Разрешить")) { agenda.ask() } }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in agenda.check(store.s.notch && store.s.calendar) }
     }
 }
 
@@ -712,6 +787,8 @@ private struct ClipboardPage: View {
             Row(title: tr("Хранить копий"), note: tr("Закреплённые не считаются.")) {
                 Picker(tr("Хранить копий"), selection: $store.s.historyLimit) { ForEach([50, 100, 200, 500], id: \.self) { Text("\($0)").tag($0) } }.labelsHidden().frame(width: 90)
             }
+            Divider()
+            toggle(tr("Искать текст на картинках"), tr("Mac читает его сам, без интернета. ⇧↩ вставляет только текст."), $store.s.readImages)
             Divider()
             toggle(tr("Пауза"), tr("Пока включена, ничего не запоминается."), $clips.paused)
         }

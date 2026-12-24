@@ -9,7 +9,7 @@ cd "${0:A:h}"
 [[ -f AppIcon.icns ]] || { swift icon.swift .build/AppIcon.iconset && iconutil -c icns .build/AppIcon.iconset -o AppIcon.icns }
 swift build -c release
 app=Snegir.app
-version="${SNEGIR_VERSION:-1.0.0}"
+version="${SNEGIR_VERSION:-1.1.0}"
 sign="${SNEGIR_SIGN:--}"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
@@ -18,8 +18,10 @@ cp AppIcon.icns "$app/Contents/Resources/"
 cp -R Languages "$app/Contents/Resources/"
 cp LICENSE "$app/Contents/Resources/LICENSE.txt"
 for l in en ru; do mkdir -p "$app/Contents/Resources/$l.lproj"; done
-echo '"CFBundleDisplayName" = "Snegir";' > "$app/Contents/Resources/en.lproj/InfoPlist.strings"
-echo '"CFBundleDisplayName" = "Снегирь";' > "$app/Contents/Resources/ru.lproj/InfoPlist.strings"
+echo '"CFBundleDisplayName" = "Snegir";
+"NSCalendarsFullAccessUsageDescription" = "Snegir shows your next meetings in the notch. It only reads the calendar and sends it nowhere.";' > "$app/Contents/Resources/en.lproj/InfoPlist.strings"
+echo '"CFBundleDisplayName" = "Снегирь";
+"NSCalendarsFullAccessUsageDescription" = "Снегирь показывает ближайшие встречи в чёлке. Он только читает календарь и никуда его не отправляет.";' > "$app/Contents/Resources/ru.lproj/InfoPlist.strings"
 clang -fobjc-arc -dynamiclib -O2 -arch arm64 -arch arm64e -mmacosx-version-min=14.0 -framework Foundation helper/Artwork.m -o "$app/Contents/Frameworks/Artwork.dylib"
 cat > "$app/Contents/Info.plist" <<P
 <?xml version="1.0" encoding="UTF-8"?>
@@ -40,11 +42,18 @@ cat > "$app/Contents/Info.plist" <<P
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSCalendarsFullAccessUsageDescription</key><string>Snegir shows your next meetings in the notch. It only reads the calendar and sends it nowhere.</string>
 </dict></plist>
 P
 how=(--force --sign "$sign")
 [[ "$sign" == "-" ]] || how+=(--options runtime --timestamp)
 codesign $how "$app/Contents/Frameworks/Artwork.dylib"
+if [[ "$sign" != "-" ]]; then
+  # With Apple's hardened runtime the calendar has to be named here as well.
+  rights=$(mktemp)
+  echo '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>com.apple.security.personal-information.calendars</key><true/></dict></plist>' > "$rights"
+  how+=(--entitlements "$rights")
+fi
 codesign $how "$app"
 echo "Done: $PWD/$app ($version)"
 # Each build gets a new local signature, and macOS keeps the permission tied to the old one.

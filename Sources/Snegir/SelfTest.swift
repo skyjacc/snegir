@@ -101,6 +101,41 @@ enum SelfTest {
         let c1 = Clip(kind: .text, text: "Привет мир", app: "Notes"), c2 = Clip(kind: .link, text: "https://a.com", app: "Safari", pinned: true)
         check(ClipStore.filter([c1, c2], query: "", kind: nil).first == c2, "pinned first")
         check(ClipStore.filter([c1, c2], query: "ПРИВЕТ", kind: nil) == [c1], "search ignores case")
+        let c3 = Clip(kind: .image, image: "x.png", words: "Счёт за свет\nитого 420", app: "Preview")
+        check(ClipStore.filter([c1, c3], query: "счёт 420", kind: nil) == [c3] && c3.readable.hasPrefix("Счёт"), "words in a picture are found")
+        let oldClip = Data(#"[{"id":"6F9619FF-8B86-D011-B42D-00CF4FC964FF","kind":"image","text":"","paths":[],"image":"a.png","app":"","date":0,"pinned":false}]"#.utf8)
+        check((try? JSONDecoder().decode([Clip].self, from: oldClip))?.first.map { $0.words == nil } == true, "history of version 1.0 is still read")
+        check(Reading.clean(["Оплата", "4242 4242 4242 4242", "спасибо"]) == "Оплата\nспасибо", "card numbers in pictures are skipped")
+        let sheet = FileManager.default.temporaryDirectory.appendingPathComponent("snegir-\(UUID().uuidString).png")
+        let page = NSImage(size: CGSize(width: 600, height: 160), flipped: false) { r in
+            NSColor.white.setFill(); r.fill()
+            ("Снегирь ест рябину" as NSString).draw(at: CGPoint(x: 30, y: 90), withAttributes: [.font: NSFont.systemFont(ofSize: 30), .foregroundColor: NSColor.black])
+            ("Meeting on Thursday" as NSString).draw(at: CGPoint(x: 30, y: 30), withAttributes: [.font: NSFont.systemFont(ofSize: 30), .foregroundColor: NSColor.black])
+            return true
+        }
+        try? page.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:))?.representation(using: .png, properties: [:])?.write(to: sheet)
+        let found = Reading.words(in: sheet)
+        try? FileManager.default.removeItem(at: sheet)
+        check(found.contains("рябину") && found.contains("Thursday"), "text in a picture is read: \(found)")
+        check(Reading.words(in: URL(fileURLWithPath: "/nowhere.png")).isEmpty, "a missing picture is no trouble")
+
+        // Permission after an update
+        check(Access.outdated(trusted: false, build: "b", last: "a") && !Access.outdated(trusted: true, build: "b", last: "a"), "an old permission is noticed")
+        check(!Access.outdated(trusted: false, build: "b", last: "b") && !Access.outdated(trusted: false, build: "b", last: nil), "switched off by hand or never given is something else")
+        check(Access.build.count >= 40, "the build knows itself: \(Access.build)")
+
+        // Meetings
+        let noon = Calendar.current.date(bySettingHour: 12, minute: 0, second: 0, of: Date())!
+        func meet(_ id: String, _ from: Double, _ to: Double, allDay: Bool = false) -> Meeting { Meeting(id: id, title: id, start: noon.addingTimeInterval(from * 60), end: noon.addingTimeInterval(to * 60), allDay: allDay) }
+        let day = [meet("later", 180, 240), meet("over", -90, -30), meet("now", -10, 20), meet("next", 25, 55), meet("holiday", -720, 720, allDay: true), meet("tomorrow", 22 * 60, 23 * 60)]
+        check(Agenda.upcoming(day, now: noon).map(\.id) == ["now", "next", "later", "tomorrow"], "meetings in order, without the past and whole days")
+        check(Agenda.soon(day, now: noon) == nil && Agenda.soon(day, now: noon.addingTimeInterval(15 * 60))?.id == "next" && Agenda.soon(day, now: noon.addingTimeInterval(25 * 60)) == nil, "the notch counts down the last ten minutes")
+        check(Agenda.change(day, after: noon) == noon.addingTimeInterval(15 * 60) && Agenda.change([], after: noon) == nil, "the next change is known")
+        check(Agenda.when(day[3], now: noon) == "через 25 мин" && Agenda.when(day[2], now: noon).hasPrefix("до ") && Agenda.when(day[5], now: noon).hasPrefix("завтра") && Agenda.when(day[0], now: noon) == Agenda.clock(day[0].start), "the time is said briefly")
+
+        // Knocks of the trackpad
+        check(Haptic.mark(from: 0.51, to: 0.52) == nil && Haptic.mark(from: 0.54, to: 0.56) == .step && Haptic.mark(from: 0.56, to: 0.54) == .step && Haptic.mark(from: 0.97, to: 1) == .end && Haptic.mark(from: 0.02, to: 0) == .end && Haptic.mark(from: 1, to: 1) == nil, "knocks every five percent and at the ends")
+        check(!NotchState.isAirDrop(CGPoint(x: 200, y: 100)) && NotchState.isAirDrop(CGPoint(x: 520, y: 100)), "files go to the side they are dropped on")
 
         // Clipboard reading, on a private pasteboard
         let cs = ClipStore.shared
@@ -130,6 +165,8 @@ enum SelfTest {
         // Trackpad, with made-up fingers
         var did: [String] = []
         Run.intercept = { did.append($0) }
+        var knocks: [Haptic.Kind] = []
+        Haptic.intercept = { knocks.append($0) }
         Store.shared.s.showPad = false
         let pad = PadEngine()
         pad.keyIsDown = { true }
@@ -150,6 +187,11 @@ enum SelfTest {
         pad.state.layout.left = .tabs
         stroke([CGPoint(x: 0.03, y: 0.2), CGPoint(x: 0.03, y: 0.45)])
         check(did == ["tabs+", "tabs+"], "edge slider steps: \(did)")
+        check(knocks == [.end, .end, .step, .step], "actions and steps are felt: \(knocks)")
+        knocks = []; Store.shared.s.haptics = false
+        stroke([CGPoint(x: 0.03, y: 0.2), CGPoint(x: 0.03, y: 0.45)])
+        check(knocks.isEmpty, "and not when switched off")
+        Store.shared.s.haptics = true
         pad.touches([Finger(id: 1, p: CGPoint(x: 0.97, y: 0.3))]); pad.touches([]) // finger already waiting
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
         // A busy Mac can take its time to tell the volume.
@@ -534,6 +576,9 @@ enum Shots {
         store.add(Clip(kind: .link, text: "https://example.com/page?utm_source=x&id=4", app: "Safari"))
         store.add(Clip(kind: .text, text: "Купить снегирю рябины", app: "Заметки"))
         shot("clips", CGSize(width: 760, height: 480), ClipPanelView(state: ClipPanelState(), choose: {}))
+        store.add(Clip(kind: .image, image: "none.png", size: "1200 × 800", words: "Счёт за электричество № 4821\nИтого 420", app: "Preview"))
+        shot("clips-picture", CGSize(width: 760, height: 480), ClipPanelView(state: ClipPanelState(), choose: {}))
+        store.delete(store.items[0])
         let ts = ClipPanelState()
         ts.source = store.items[1]
         shot("clips-change", CGSize(width: 760, height: 480), ClipPanelView(state: ts, choose: {}))
@@ -552,6 +597,18 @@ enum Shots {
         n.open = true; n.peek = true
         shot("notice-card", CGSize(width: 680, height: 260), NotchView().background(Color(white: 0.75)))
         n.peek = false
+        n.tab = .home
+        let ag = Agenda.shared, now = Date()
+        ag.allowed = true
+        shot("notch-free", CGSize(width: 680, height: 260), NotchView().background(Color(white: 0.75)))
+        ag.meetings = [Meeting(id: "1", title: "Созвон с командой", start: now.addingTimeInterval(24 * 60), end: now.addingTimeInterval(54 * 60), color: .systemOrange),
+                       Meeting(id: "2", title: "Стоматолог на улице с длинным названием", start: now.addingTimeInterval(26 * 3600), end: now.addingTimeInterval(27 * 3600), color: .systemTeal)]
+        shot("notch-meetings", CGSize(width: 680, height: 260), NotchView().background(Color(white: 0.75)))
+        ag.allowed = false; ag.meetings = []
+        n.tab = .shelf; n.dropping = true; n.overAirDrop = true
+        shot("notch-airdrop", CGSize(width: 680, height: 260), NotchView().background(Color(white: 0.75)))
+        n.dropping = false; n.overAirDrop = false
+        Store.shared.s.shelf = ["/etc/hosts", "/Applications"]
         for t in NotchTab.allCases { n.tab = t; shot("notch-" + t.rawValue, CGSize(width: 680, height: 260), NotchView().background(Color(white: 0.75))) }
     }
 }
