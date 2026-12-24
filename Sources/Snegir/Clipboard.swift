@@ -454,6 +454,21 @@ final class ClipPanel: NSObject, NSWindowDelegate {
     }
 }
 
+/// Line by line, and only the lines that can be seen. The window measures its parts dozens of times whenever a copy arrives,
+/// even while it is closed, and a text of a hundred lines in one piece takes a second then.
+struct LongText: View {
+    var text: String
+    var font: Font
+    var body: some View {
+        let lines = text.prefix(4000).split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(lines.indices, id: \.self) { i in Text(lines[i].isEmpty ? " " : lines[i]).frame(maxWidth: .infinity, alignment: .leading) }
+            }.font(font)
+        }
+    }
+}
+
 struct ClipPanelView: View {
     @ObservedObject var state: ClipPanelState
     @ObservedObject var store = ClipStore.shared
@@ -554,17 +569,17 @@ struct ClipPanelView: View {
 
     @ViewBuilder private var detail: some View {
         if state.source != nil {
-            if state.transforms.indices.contains(state.index) { ScrollView { Text(state.transforms[state.index].1.prefix(4000)).font(.system(size: 13, design: .monospaced)).frame(maxWidth: .infinity, alignment: .leading) } }
+            if state.transforms.indices.contains(state.index) { LongText(text: state.transforms[state.index].1, font: .system(size: 13, design: .monospaced)) }
         } else if state.list.indices.contains(state.index) {
             let c = state.list[state.index]
             VStack(alignment: .leading, spacing: 10) {
                 if c.kind == .image {
                     ClipPreview(clip: c, lines: 8).frame(maxWidth: .infinity, maxHeight: .infinity)
-                    if !c.readable.isEmpty { ScrollView { Text(c.readable.prefix(4000)).font(.system(size: 12)).frame(maxWidth: .infinity, alignment: .leading) }.frame(height: 96) }
+                    if !c.readable.isEmpty { LongText(text: c.readable, font: .system(size: 12)).frame(height: 96) }
                 } else if c.kind == .color {
                     RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color(hex: c.text) ?? .clear).frame(maxHeight: .infinity)
                 } else {
-                    ScrollView { Text((c.kind == .file ? c.paths.joined(separator: "\n") : c.text).prefix(4000)).font(.system(size: 13, design: c.kind == .code ? .monospaced : .default)).frame(maxWidth: .infinity, alignment: .leading) }
+                    LongText(text: c.kind == .file ? c.paths.joined(separator: "\n") : c.text, font: .system(size: 13, design: c.kind == .code ? .monospaced : .default))
                 }
                 Text([c.app, c.date.formatted(.relative(presentation: .named).locale(Language.locale))].filter { !$0.isEmpty }.joined(separator: ", ")).font(.system(size: 12)).foregroundStyle(Look.fog)
             }

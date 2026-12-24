@@ -354,6 +354,13 @@ enum SelfTest {
         let early = ClipPanel()
         early.prepare(); early.prepare()
         check(early.ready && !early.visible, "the clipboard window is made in advance and stays hidden")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        let many = Clip(kind: .text, text: (0..<120).map { "17:\($0) 🔥 → freeze \($0 * 7) ms: some words, строка" }.joined(separator: "\n"), app: "Terminal")
+        let work = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        ClipStore.shared.add(many); RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        let took = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - work) / 1e9
+        check(took < 0.3, "a long copy does not hold up the app while the clipboard window is closed (\(Journal.ms(took)))")
+        ClipStore.shared.delete(many)
 
         // The journal
         try? FileManager.default.removeItem(at: Journal.folder)
@@ -506,7 +513,12 @@ enum SelfTest {
         settle()
         var list: CFTypeRef?
         let answer = AXUIElementCopyAttributeValue(AXUIElementCreateApplication(getpid()), kAXWindowsAttribute as CFString, &list)
-        if let el = (list as? [AXUIElement])?.first, let screen = win.screen {
+        // The level bar may still be on its way out, and it is a window too.
+        let ours = (list as? [AXUIElement])?.first { e in
+            var kind: CFTypeRef?
+            return AXUIElementCopyAttributeValue(e, kAXSubroleAttribute as CFString, &kind) == .success && kind as? String == kAXStandardWindowSubrole
+        }
+        if let el = ours, let screen = win.screen {
             let w = AXWindow(element: el), area = NSScreen.flip(screen.visibleFrame), was = w.frame
             func near(_ a: CGRect?, _ b: CGRect) -> Bool { a.map { abs($0.minX - b.minX) < 3 && abs($0.minY - b.minY) < 3 && abs($0.width - b.width) < 3 && abs($0.height - b.height) < 3 } ?? false }
             WindowMover.apply(.left, to: w)
@@ -720,6 +732,10 @@ enum Shots {
         store.add(Clip(kind: .link, text: "https://example.com/page?utm_source=x&id=4", app: "Safari"))
         store.add(Clip(kind: .text, text: "Купить снегирю рябины", app: "Заметки"))
         shot("clips", CGSize(width: 760, height: 480), ClipPanelView(state: ClipPanelState(), choose: {}))
+        let log = (0..<120).map { $0 % 9 == 4 ? "" : "17:\($0) строка журнала 🔥 freeze \($0 * 7) ms: some words that are long enough to need a second line here" }.joined(separator: "\n")
+        store.add(Clip(kind: .text, text: log, app: "Terminal"))
+        shot("clips-long", CGSize(width: 760, height: 480), ClipPanelView(state: ClipPanelState(), choose: {}))
+        store.delete(store.items[0])
         if let r = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1200, pixelsHigh: 800, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) {
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: r)
