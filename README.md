@@ -10,7 +10,7 @@
   <a href="#install"><b>Install</b></a> &nbsp; <a href="README.ru.md">Русский</a> &nbsp; <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
-<p align="center"><img src="docs/promo.gif" width="860" alt="Snegir in motion: a message is read and answered in the notch, one of two players is paused, a file goes to AirDrop, a circle is drawn on the trackpad, windows snap into place"></p>
+<p align="center"><img src="docs/promo.gif" width="860" alt="Snegir in motion: a message is read and answered in the notch, one of two players is paused, a file goes to AirDrop, a circle is drawn on the trackpad, windows snap into place, a long copied text opens at once"></p>
 
 ## Why
 

@@ -10,7 +10,7 @@ import SwiftUI
 /// Tools/promo.sh joins the frames.
 @MainActor enum Promo {
     static let size = CGSize(width: 1920, height: 1080)
-    static let length = 25.35
+    static let length = 26.25
 
     static func run(_ a: [String]) {
         let folder = URL(fileURLWithPath: a.first ?? "promo")
@@ -84,9 +84,11 @@ import SwiftUI
         file = image(Photo().frame(width: 180, height: 220), 2)
 
         let store = ClipStore.shared
+        let days = (1...40).map { "Day \($0). " + ["Fresh snow, the feeder is empty by noon.", "Two bullfinches on the rowan tree.", "Clear and cold, long walk to the lake.", "Thaw. Clean the feeder, buy seeds."][$0 % 4] }
         for c in [Clip(kind: .text, text: "Buy rowan berries for the birds", app: "Notes"),
                   Clip(kind: .color, text: "#F1EFEC", app: "Preview"),
                   Clip(kind: .code, text: "func hello() {\n    print(\"Snow!\")\n}", app: "Xcode"),
+                  Clip(kind: .text, text: "Winter diary\n\n" + days.joined(separator: "\n"), app: "Notes"),
                   Clip(kind: .link, text: "https://example.com/winter?id=4", app: "Safari"),
                   Clip(kind: .text, text: "The meeting moved to Thursday, 10:30", app: "Mail")] { store.add(c) }
         for i in 0..<3 {
@@ -376,7 +378,7 @@ private struct Key: View {
 private struct PromoFrame: View {
     var t: Double
     /// Beginnings of the scenes.
-    private let notch = 3.0, pad = 11.55, windows = 15.35, clips = 17.65, end = 22.15
+    private let notch = 3.0, pad = 11.55, windows = 15.35, clips = 17.65, end = 23.05
 
     var body: some View {
         ZStack {
@@ -531,7 +533,7 @@ private struct PromoFrame: View {
     private var clipScene: some View {
         func tap(_ a: Double) -> Double { ease(t, clips + a, clips + a + 0.07) * (1 - ease(t, clips + a + 0.12, clips + a + 0.24)) }
         let press = max(tap(0.2), tap(0.47)), open = spring(t, clips + 0.7, 0.55), gone = ease(t, clips + 0.68, clips + 0.85)
-        let i = t < clips + 1.35 ? 0 : t < clips + 1.6 ? 1 : 2, turn = clips + 2.45
+        let i = t < clips + 1.5 ? 0 : t < clips + 1.85 ? 1 : 2, turn = clips + 3.35
         return pass(ZStack {
             Key(press: press).scaleEffect(1.25 + 0.5 * gone).blur(radius: 30 * gone).opacity(1 - gone).offset(y: -20)
             if open > 0 {
@@ -539,7 +541,8 @@ private struct PromoFrame: View {
                     .shadow(color: .white.opacity(0.12), radius: 110)
                     .scaleEffect(mix(0.7, 1, open)).opacity(ease(t, clips + 0.7, clips + 0.85)).offset(y: 110)
             }
-            Words(text: "Everything you copied.", t: t, from: clips + 0.75, to: turn + 0.05, size: 100).offset(y: -400)
+            Words(text: "Everything you copied.", t: t, from: clips + 0.75, to: clips + 1.95, size: 100).offset(y: -400)
+            Words(text: "Long texts, no waiting.", t: t, from: clips + 1.9, to: turn + 0.05, size: 100).offset(y: -400)
             Words(text: "Even words in pictures.", t: t, from: turn, to: end, size: 100).offset(y: -400)
         }, clips, end)
     }
