@@ -56,14 +56,15 @@ final class Agenda: ObservableObject {
     }
 
     /// Asks macOS the first time. After a refusal only the person can change it, in System Settings.
-    func ask() {
+    func ask(then: @escaping () -> Void = {}) {
         guard EKEventStore.authorizationStatus(for: .event) == .notDetermined else {
             Access.shared.openPane("com.apple.preference.security?Privacy_Calendars")
+            then()
             return
         }
         let s = EKEventStore()
         s.requestFullAccessToEvents { _, _ in
-            DispatchQueue.main.async { _ = s; Agenda.shared.check(Store.shared.s.notch && Store.shared.s.calendar) }
+            DispatchQueue.main.async { _ = s; Agenda.shared.check(Store.shared.s.notch && Store.shared.s.calendar); then() }
         }
     }
 

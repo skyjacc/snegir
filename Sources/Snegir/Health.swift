@@ -86,7 +86,14 @@ final class Health: NSObject, ObservableObject {
             tr("Очередь задач Mac: \(Self.number(now.load)) на \(cores) ядер"),
             tr("Нагрев: \(heat)"),
             tr("Универсальный доступ: \(yes), стекло: \(glass)"),
-        ].joined(separator: "\n")
+        ].joined(separator: "\n") + Self.journal()
+    }
+
+    /// The journal's part is for whoever reads the code, so it is English like the file itself.
+    private static func journal() -> String {
+        guard Journal.running else { return "" }
+        let j = Journal.now, f = j.freezes.suffix(12).map { "\($0.date.formatted(date: .omitted, time: .standard)) freeze \(Journal.ms($0.seconds)): \($0.place)" }
+        return "\n\n" + (["journal since \(j.since.formatted(date: .omitted, time: .standard)), freezes: \(j.freezes.count)"] + f + Journal.table()).joined(separator: "\n")
     }
 
     var heat: String {
@@ -119,7 +126,9 @@ final class Health: NSObject, ObservableObject {
     // MARK: Delay of keys and mouse events
 
     struct Ages { var on = false, count = 0, sum = 0.0, worst = 0.0 }
-    private static let ages = OSAllocatedUnfairLock(initialState: Ages())
+    /// Whoever wants to know; each empties only its own figures.
+    enum Reader: Int, CaseIterable { case page, journal }
+    private static let ages = OSAllocatedUnfairLock(initialState: Reader.allCases.map { _ in Ages() })
 
     /// Called on the input thread for every event we get. The event carries the time it was made.
     /// (The latency macOS reports for an event tap is no good: it also grows while nothing happens at all.)
@@ -127,16 +136,16 @@ final class Health: NSObject, ObservableObject {
         guard e.timestamp > 0 else { return }
         let age = Double(Int64(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) - Int64(e.timestamp)) / 1e6
         ages.withLock { a in
-            guard a.on, age >= 0 else { return }
-            a.count += 1; a.sum += age; a.worst = max(a.worst, age)
+            guard age >= 0 else { return }
+            for i in a.indices where a[i].on { a[i].count += 1; a[i].sum += age; a[i].worst = max(a[i].worst, age) }
         }
     }
 
-    static func listen(_ on: Bool) { ages.withLock { $0 = Ages(on: on) } }
+    static func listen(_ on: Bool, for r: Reader = .page) { ages.withLock { $0[r.rawValue] = Ages(on: on) } }
 
     /// In milliseconds; nil when there was nothing to measure.
-    static func delay() -> (average: Double, worst: Double)? {
-        let a = ages.withLock { a in defer { a = Ages(on: a.on) }; return a }
+    static func delay(for r: Reader = .page) -> (average: Double, worst: Double)? {
+        let a = ages.withLock { a in defer { a[r.rawValue] = Ages(on: a[r.rawValue].on) }; return a[r.rawValue] }
         return a.count > 0 ? (a.sum / Double(a.count), a.worst) : nil
     }
 }

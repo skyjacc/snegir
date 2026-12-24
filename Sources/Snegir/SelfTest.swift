@@ -2,10 +2,15 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 import AppKit
+import EventKit
 import SwiftUI
 
 /// `Snegir --selftest` checks the logic that needs no permissions or windows.
 enum SelfTest {
+    /// Holds up the main thread on purpose.
+    private static var stalled = 0
+    @inline(never) private static func stall(_ s: Double) { Thread.sleep(forTimeInterval: s); stalled += 1 }
+
     static func run() -> Bool {
         var failed = 0, passed = 0
         func check(_ ok: Bool, _ name: String) { if ok { passed += 1 } else { failed += 1; print("FAIL", name) } }
@@ -155,7 +160,12 @@ enum SelfTest {
         check(cs.items[0].kind == .file && cs.items[0].paths == ["/etc/hosts"], "files")
         let dot = NSImage(size: CGSize(width: 4, height: 4), flipped: false) { NSColor.red.setFill(); $0.fill(); return true }
         put { $0.setData(dot.tiffRepresentation!, forType: .tiff) }
-        check(cs.items[0].kind == .image && cs.picture(cs.items[0]) != nil, "images")
+        check(cs.items[0].kind == .image, "images")
+        var painted: NSImage?
+        cs.paint(cs.items[0], side: 360) { painted = $0 }
+        let soon = Date().addingTimeInterval(5)
+        while painted == nil, Date() < soon { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        check(painted != nil && max(painted!.size.width, painted!.size.height) <= 360, "a small picture is made aside")
         cs.copy(cs.items[2])
         cs.poll(wait: true)
         check(cs.board.string(forType: .string) == "первая" && cs.items.count == 4, "own copies are not recorded")
@@ -299,20 +309,76 @@ enum SelfTest {
         check(whole == NotchView.openSize && card.width == NoticeCard.width && card.height < 160 && card.height <= NotchController.area.height, "a notification opens a small card: \(card)")
         var long = hi; long.body = String(repeating: "Длинный текст ", count: 200)
         check(NoticeCard.height(long, bar: 40) <= NotchController.area.height, "a long text still fits")
+        let notch = CGSize(width: 190, height: 32)
+        let brief = NoticeDrop.size(hi, notch: notch), tall = NoticeDrop.size(long, notch: notch)
+        check(NoticeDrop.size(Notice(id: "s", app: "Почта", title: "Анна", body: "Привет"), notch: notch) == nil && NoticeDrop.size(Notice(id: "s", app: "Почта", title: "Анна"), notch: notch) == nil, "a short notification stays a line")
+        check(brief.map { $0.height > 80 && $0.height < 120 && $0.width < NoticeCard.width } ?? false && tall.map { $0.height > brief!.height && $0.height < 140 } ?? false, "the notch comes down for the text, three lines at most: \(String(describing: brief)), \(String(describing: tall))")
+        Store.shared.s.noticeText = false
+        check(NoticeDrop.size(long, notch: notch) == nil, "coming down can be switched off")
+        Store.shared.s.noticeText = true
+        check(Notices.seconds(for: hi) < 6 && Notices.seconds(for: long) == 9, "a longer text stays longer")
         state.open = true
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
         check(ns.fresh != nil, "it stays while the notch is open")
+        check(NoticeWatcher.title(of: "Name:Reply\nTarget:0x0\nSelector:(null)") == "Reply" && NoticeWatcher.title(of: "AXPress") == nil, "the buttons of a banner have names")
+        check(["Reply", "Ответить", "Antworten", "返信"].allSatisfy(NoticeWatcher.isReply) && !["Show Details", "Close", "Mark as read", "Закрыть"].contains(where: NoticeWatcher.isReply), "the reply button is recognised")
+        check(["Mark as read", "Прочитано"].allSatisfy(NoticeWatcher.isRead) && !["Reply", "Close"].contains(where: NoticeWatcher.isRead), "and the one for read messages")
+        var chat = long; chat.reply = true
+        check(NoticeCard.height(chat, bar: 40) > NoticeCard.height(long, bar: 40) && NoticeCard.height(chat, bar: 40) <= NotchController.area.height, "there is room for an answer")
+        let shown = Notices.shared.fresh
+        Answer.shared.words = "пишу"
+        Notices.shared.add(Notice(id: "later", app: "Почта", title: "Позже"))
+        check(Notices.shared.fresh == shown && Notices.shared.items.first?.id == "later", "a new notification does not take an answer away")
+        Answer.shared.reset(); Notices.shared.remove(Notices.shared.items[0])
         state.open = false; state.peek = false
         RunLoop.main.run(until: Date().addingTimeInterval(1.6))
         check(ns.fresh == nil && ns.items.count == 1, "it leaves by itself and stays in the list")
         ns.add(Notice(id: "3", app: "Календарь", title: "Встреча", alert: true))
         check(ns.fresh == nil && ns.items.count == 2, "an alert is left to macOS")
+        Notices.shared.add(Notice(id: "chat", app: "Почта", title: "Ответь", reply: true))
+        Notices.shared.left(["other"])
+        let has = Notices.shared.fresh?.reply == true
+        Notices.shared.left(["chat"])
+        check(has && Notices.shared.fresh?.reply == false, "the answer field goes together with the banner")
+        Answer.shared.start(Notices.shared.fresh!)
+        check(!Answer.shared.ready && !Answer.shared.opening && Answer.shared.failed, "without the banner nothing is opened")
+        Answer.shared.reset(); Notices.shared.remove(Notices.shared.items[0])
+        Notices.shared.dismiss()
         for i in 0..<40 { ns.add(Notice(id: "n\(i)", app: "Почта", title: "\(i)")) }
         check(ns.items.count == Notices.limit && ns.items.first?.title == "39" && ns.unread == Notices.limit, "the list is limited")
         ns.seen(); ns.clear()
         check(ns.items.isEmpty && ns.fresh == nil && ns.unread == 0 && Notices.url(of: "../x") == nil && Notices.url(of: "Finder") != nil, "the list is cleared")
         check(Health.memory() > 5 && Health.cpuSeconds() > 0 && Health.shared.report.contains("Кадры"), "the report has its figures")
         Levels.intercept = nil
+
+        let early = ClipPanel()
+        early.prepare(); early.prepare()
+        check(early.ready && !early.visible, "the clipboard window is made in advance and stays hidden")
+
+        // The journal
+        try? FileManager.default.removeItem(at: Journal.folder)
+        Journal.note("secret"); _ = Journal.time("nothing") { 1 }
+        check(!Journal.running && !FileManager.default.fileExists(atPath: Journal.folder.path) && Journal.now.counts.isEmpty, "switched off, the journal writes nothing")
+        try? FileManager.default.createDirectory(at: Journal.folder, withIntermediateDirectories: true)
+        for d in 10...19 { try? Data("x".utf8).write(to: Journal.folder.appendingPathComponent("2020-01-\(d).txt")) }
+        Journal.shared.check(true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+        // A busy Mac may really hold this up for a moment, but never that long and not in that function.
+        let calm = Journal.now.freezes.filter { $0.seconds > 0.6 || $0.place.contains("stall") }.count
+        Journal.step("a test")
+        stall(0.9)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+        let caught = Journal.now.freezes.last { $0.place.contains("stall") }
+        check(calm == 0 && caught.map { $0.ours && $0.seconds > 0.6 && $0.seconds < 3 && $0.place.contains("after: a test") && $0.place.contains("worked ") } ?? false, "a freeze is caught with its place: \(Journal.now.freezes)")
+        Journal.took("test.fast", 0.001); Journal.took("test.fast", 0.003); Journal.took("test.bad", 0.02, ok: false)
+        check(Journal.now.counts["test.fast"].map { $0.times == 2 && $0.worst == 0.003 } ?? false && Journal.now.counts["test.bad"]?.failed == 1, "functions are counted")
+        check(Health.shared.report.contains("stall") && Health.shared.report.contains("test.fast: 2 times"), "the report has the journal's part")
+        Journal.shared.check(false)
+        let written = (try? String(contentsOf: Journal.today, encoding: .utf8)) ?? ""
+        let rights = (try? FileManager.default.attributesOfItem(atPath: Journal.today.path))?[.posixPermissions] as? Int
+        check(written.contains("freeze") && written.contains("failed   test.bad") && !written.contains("slow     test.fast") && written.hasSuffix("stop     \n") && rights == 0o600, "the journal is written: \(written)")
+        check((try? FileManager.default.contentsOfDirectory(atPath: Journal.folder.path))?.count == Journal.days, "old days are thrown away")
+        check(Journal.short("closure #1 () -> () in Snegir.ClipStore.poll(wait: Swift.Bool) -> ()") == "ClipStore.poll" && Journal.short("static Snegir.Main.main() -> ()") == "Main.main" && Journal.short("function signature specialization <Arg[0] = Dead> of static Snegir.SelfTest.stall(Swift.Double) -> ()") == "SelfTest.stall" && Journal.short("closure #1 () -> () in Snegir.ClipStore.(read in _A31172E41DCAFB98)(app: Swift.String) -> Snegir.Clip?") == "ClipStore.read" && Journal.short("-[NSView display]") == "-[NSView display]", "names are short")
 
         // Keys, as the event tap would see them
         let input = InputTap(pad: pad)
@@ -379,6 +445,55 @@ enum SelfTest {
         let big = NSImage(size: CGSize(width: 900, height: 600), flipped: false) { NSColor.gray.setFill(); $0.fill(); return true }
         check((NowPlaying.small(big.tiffRepresentation!)?.size.width ?? 0) == 160, "covers are made small")
         check(NowPlaying.small(Data([1, 2, 3])) == nil, "a broken cover is ignored")
+
+        // Several players at once
+        let np = NowPlaying(), png = NSBitmapImageRep(data: big.tiffRepresentation!)!.representation(using: .png, properties: [:])!.base64EncodedString()
+        let one = #"{"id":1,"app":"com.spotify.client","title":"Снег","playing":true,"main":true,"next":true,"previous":true,"duration":200,"elapsed":20}"#
+        let two = #"{"id":2,"app":"com.google.Chrome","title":"Фильм","playing":true,"main":false,"next":false,"previous":false}"#
+        func feed(_ t: String) { np.feed(Data((t + "\n").utf8)) }
+        feed("[\(one)]"); feed("[\(two),\(one)]")
+        check(np.players.map(\.key) == [2, 1] && np.track?.key == 1, "every player has a row, the active one is by the notch")
+        feed("[\(one),\(two)]")
+        check(np.players.map(\.key) == [2, 1], "rows keep their places")
+        check(np.obeys(np.players[1]) && !np.obeys(np.players[0]), "without the helper's orders a browser in the background can only be opened")
+        feed(#"{"able":true}"#)
+        check(np.able && np.obeys(np.players[0]) && np.players.count == 2, "with them every player has its buttons")
+        feed(#"{"id":1,"title":"Снег","art":"\#(png)"}"#)
+        check(np.art != nil && np.art(np.players[0]) == nil, "a cover belongs to its player")
+        feed("[\(one.replacingOccurrences(of: "Снег", with: "Лёд")),\(two)]")
+        check(np.art == nil, "the cover of the last track is not shown with the next")
+        feed("[\(one.replacingOccurrences(of: ":true,\"main\"", with: ":false,\"main\"")),\(two)]")
+        check(np.track?.key == 2, "the one that plays comes before the paused one")
+        feed(#"{"title":"Старый путь","playing":true,"elapsed":0}"#)
+        check(np.players.count == 1 && np.track.map(np.obeys) == true, "the simple way still works")
+        feed("[]")
+        check(np.players.isEmpty && np.track == nil, "nothing plays")
+        if NowPlaying.helper != nil {
+            let live = NowPlaying.shared
+            live.start()
+            for _ in 0..<50 where live.heard + live.lost < 2 { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+            check(live.heard > 0 && live.lost == 0, "the real helper is understood: \(live.heard) lines, \(live.lost) lost, \(live.players.count) players, \(live.players.filter { live.art($0) != nil }.count) covers")
+            print("  players right now: \(live.players.count), with covers: \(live.players.filter { live.art($0) != nil }.count), can be controlled: \(live.players.filter(live.obeys).count)")
+            // A program that does not exist: the order goes there and back, nobody gets it.
+            live.order(.toggle, Track(title: "nobody", playing: true, id: 999_999_999, main: false))
+            let sent = live.waiting
+            for _ in 0..<30 where live.waiting { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+            check(live.able && sent && !live.waiting && live.lost == 0, "the helper takes orders and answers")
+            live.stop()
+        } else { print("the players' helper is only in the built app, its check is skipped") }
+
+        // Permissions
+        check(Grant(0 as OSStatus) == .on && Grant(-1744 as OSStatus) == .ask && Grant(-1743 as OSStatus) == .off && Grant(-600 as OSStatus) == .closed, "answers about other programs are understood")
+        check(Grant(EKAuthorizationStatus.fullAccess) == .on && Grant(EKAuthorizationStatus.notDetermined) == .ask && Grant(EKAuthorizationStatus.writeOnly) == .off, "answers about the calendar are understood")
+        var want = Settings()
+        want.notch = true; want.calendar = true; want.clipboard = true
+        let some = [Permissions.Player(id: "a", name: "A", grant: .ask), .init(id: "b", name: "B", grant: .closed), .init(id: "c", name: "C", grant: .on)]
+        check(Permissions.missing(want, access: false, calendar: .ask, clipboard: .off, players: some) == 5, "everything missing is counted, a closed player too")
+        check(Permissions.missing(want, access: true, calendar: .off, clipboard: .on, players: [.init(id: "a", name: "A", grant: .off)]) == 0, "what was turned down does not nag")
+        want.notch = false; want.clipboard = false
+        check(Permissions.missing(want, access: true, calendar: .ask, clipboard: .off, players: some) == 0, "parts that are switched off need nothing")
+        check(Grant(Permissions.automation("app.snegir.nobody", ask: false)) == .closed, "a program that does not run cannot be asked about")
 
         // Moving a window of our own through Accessibility
         let app = NSApplication.shared
@@ -482,6 +597,25 @@ enum Shots {
                 scene("notch closes, \(n)") { NotchState.shared.open = false }
                 scene("notch opens, \(n)") { NotchState.shared.open = true }
             }
+            for i in 0..<80 {
+                let t = String(repeating: "Строка номер \(i), a line of text. ", count: i % 9 == 0 ? 130 : 1 + i % 20)
+                ClipStore.shared.add(i % 3 == 0 ? Clip(kind: .image, image: "none.png", size: "1200 × \(800 + i)", words: t, app: "Preview") : Clip(kind: i % 7 == 0 ? .link : .text, text: t, app: "Safari"))
+            }
+            let cs = ClipPanelState(), cw = window(CGRect(x: 100, y: 100, width: 760, height: 480), EmptyView(), 5)
+            if env["SNEGIR_WARM"] != nil {
+                print(String(format: "memory %.0f MB", Health.memory()))
+                scene("clips prepared") { cw.contentView = NSHostingView(rootView: ClipPanelView(state: cs, choose: {})); ClipPanel.warm(cw) }
+                print(String(format: "memory %.0f MB", Health.memory()))
+                scene("clips open after that") { cs.opened += 1; cw.orderFrontRegardless() }
+                print(String(format: "memory %.0f MB", Health.memory()))
+                cw.orderOut(nil)
+            }
+            for n in ["first", "again"] {
+                scene("clips open, \(n)") { cw.contentView = NSHostingView(rootView: ClipPanelView(state: cs, choose: {})); cw.orderFrontRegardless() }
+                scene("clips next, \(n)") { cs.index += 1 }
+                scene("clips shown again, \(n)") { cw.orderOut(nil); cs.index = 0; cs.opened += 1; cw.orderFrontRegardless() }
+            }
+            cw.orderOut(nil)
             let sw = window(CGRect(x: 100, y: 100, width: 920, height: 700), EmptyView(), 5)
             scene("settings open") { sw.contentView = SettingsView.host() }
             if let only = env["SNEGIR_FLIP"].flatMap(Page.init(rawValue:)) {
@@ -560,10 +694,20 @@ enum Shots {
             w.close()
         }
         if CommandLine.arguments.contains("--glass") { glass(folder); return }
+        let rights = Permissions.shared
+        rights.live = false
+        rights.players = [.init(id: "com.spotify.client", name: "Spotify", grant: .ask), .init(id: "com.apple.Music", name: "Music", grant: .closed)]
+        rights.clipboard = .on; rights.calendar = .off
         for p in Page.allCases {
             Router.shared.page = p
+            if p == .health { Store.shared.s.journal = true; Journal.shared.check(true); Journal.took("window.find", 0.165); Journal.took("clip.read", 0.031) }
             shot("settings-" + p.rawValue, CGSize(width: 920, height: p == .home ? 700 : 1000), SettingsView())
         }
+        Journal.shared.check(false)
+        Access.shared.accessibility = true
+        rights.players = [.init(id: "com.spotify.client", name: "Spotify", grant: .on), .init(id: "com.apple.Music", name: "Music", grant: .on)]; rights.calendar = .on
+        Router.shared.page = .access
+        shot("settings-access-ready", CGSize(width: 920, height: 1000), SettingsView())
         let st = PadState()
         st.levels = [.volume: 0.45, .brightness: 0.8]
         st.trail = Shape.builtin[0].samples[4].prefix(34).map { CGPoint(x: 0.5 + $0.x * 0.13, y: 0.38 + $0.y * 0.2) }
@@ -576,6 +720,13 @@ enum Shots {
         store.add(Clip(kind: .link, text: "https://example.com/page?utm_source=x&id=4", app: "Safari"))
         store.add(Clip(kind: .text, text: "Купить снегирю рябины", app: "Заметки"))
         shot("clips", CGSize(width: 760, height: 480), ClipPanelView(state: ClipPanelState(), choose: {}))
+        if let r = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1200, pixelsHigh: 800, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: r)
+            NSGradient(starting: .systemRed, ending: .darkGray)?.draw(in: CGRect(x: 0, y: 0, width: 1200, height: 800), angle: 60)
+            NSGraphicsContext.restoreGraphicsState()
+            try? r.representation(using: .png, properties: [:])?.write(to: Store.folder.appendingPathComponent("clips/none.png"))
+        }
         store.add(Clip(kind: .image, image: "none.png", size: "1200 × 800", words: "Счёт за электричество № 4821\nИтого 420", app: "Preview"))
         shot("clips-picture", CGSize(width: 760, height: 480), ClipPanelView(state: ClipPanelState(), choose: {}))
         store.delete(store.items[0])
@@ -585,17 +736,26 @@ enum Shots {
         let n = NotchState.shared
         n.hasNotch = true
         NowPlaying.shared.track = Track(app: "com.apple.Music", title: "Песня для примера", artist: "Исполнитель", duration: 215, elapsed: 80, stamp: Date().timeIntervalSince1970, playing: true)
-        NowPlaying.shared.art = NowPlaying.cover().flatMap { NowPlaying.small($0.data) }
-        print(NowPlaying.shared.art == nil ? "no cover right now" : "cover found")
+        func cover(_ c: NSColor) -> NSImage { NSImage(size: CGSize(width: 160, height: 160), flipped: false) { NSGradient(starting: c, ending: .black)!.draw(in: $0, angle: 60); return true } }
+        NowPlaying.shared.art = cover(.systemTeal)
         Battery.shared.start()
         shot("notch-closed", CGSize(width: 680, height: 260), NotchView().background(Color(white: 0.75)))
         let ns = Notices.shared
         ns.add(Notice(id: "a", app: "Calendar", title: "Созвон с командой", body: "Через 10 минут", date: Date().addingTimeInterval(-2400)))
         ns.add(Notice(id: "b", app: "Mail", title: "Магазин у дома", subtitle: "Заказ собран", body: "Можно забрать сегодня до девяти вечера", date: Date().addingTimeInterval(-900)))
         ns.add(Notice(id: "c", app: "Messages", title: "Анна", body: "Привет! Ты завтра приедешь? Мы собираемся часов в семь, возьми, пожалуйста, что-нибудь к чаю и не забудь зарядку."), seconds: 60)
+        shot("notice-drop", CGSize(width: 680, height: 260), NotchView().background(Color(white: 0.75)))
+        Store.shared.s.noticeText = false
         shot("notice-line", CGSize(width: 680, height: 260), NotchView().background(Color(white: 0.75)))
+        Store.shared.s.noticeText = true
         n.open = true; n.peek = true
         shot("notice-card", CGSize(width: 680, height: 260), NotchView().background(Color(white: 0.75)))
+        var asks = ns.items[0]; asks.reply = true; asks.read = "Mark as read"; asks.body = "Ты завтра приедешь?"
+        ns.add(asks, seconds: 60)
+        shot("notice-reply", CGSize(width: 680, height: 260), NotchView().background(Color(white: 0.75)))
+        Answer.shared.ready = true; Answer.shared.words = "Да, часов в семь буду"
+        shot("notice-reply-written", CGSize(width: 680, height: 260), NotchView().background(Color(white: 0.75)))
+        Answer.shared.reset(); ns.remove(asks)
         n.peek = false
         n.tab = .home
         let ag = Agenda.shared, now = Date()
@@ -605,6 +765,13 @@ enum Shots {
                        Meeting(id: "2", title: "Стоматолог на улице с длинным названием", start: now.addingTimeInterval(26 * 3600), end: now.addingTimeInterval(27 * 3600), color: .systemTeal)]
         shot("notch-meetings", CGSize(width: 680, height: 260), NotchView().background(Color(white: 0.75)))
         ag.allowed = false; ag.meetings = []
+        let song = NowPlaying.shared.track!
+        NowPlaying.shared.feed(Data("{\"able\":true}\n".utf8))
+        NowPlaying.shared.set([song, Track(app: "com.google.Chrome", title: "Длинный ролик о том, как птицы живут зимой", artist: "Канал о птицах", duration: 900, elapsed: 700, playing: false, id: 2, main: false, next: false, previous: false)])
+        shot("notch-players", CGSize(width: 680, height: 260), NotchView().background(Color(white: 0.75)))
+        NowPlaying.shared.set(NowPlaying.shared.players + [Track(app: "com.spotify.client", title: "Радио без времени", artist: "", playing: true, id: 3, main: false, next: true, previous: false)])
+        shot("notch-players-three", CGSize(width: 680, height: 260), NotchView().background(Color(white: 0.75)))
+        NowPlaying.shared.set([song])
         n.tab = .shelf; n.dropping = true; n.overAirDrop = true
         shot("notch-airdrop", CGSize(width: 680, height: 260), NotchView().background(Color(white: 0.75)))
         n.dropping = false; n.overAirDrop = false
@@ -646,3 +813,62 @@ enum NoticeCheck {
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
     }
 }
+
+#if DEBUG
+/// Answers notifications with the title "Проба" and no others.
+enum ReplyCheck {
+    static func run() {
+        let w = Notices.shared.watcher, start = Date(), notch = NotchController()
+        notch.start()
+        func t() -> String { String(format: "%5.2f", Date().timeIntervalSince(start)) }
+        setbuf(stdout, nil)
+        w.found = { n in
+            guard n.title == "Проба" else { return }
+            DispatchQueue.main.async {
+                print(t(), n.body, "| reply", n.reply, "| read", n.read ?? "none")
+                func after(_ s: Double, _ f: @escaping () -> Void) { DispatchQueue.main.asyncAfter(deadline: .now() + s, execute: f) }
+                switch n.body.components(separatedBy: " ").first {
+                // The whole way a person goes: the card, a click on the field, the words, Enter.
+                case "клик":
+                    // Key presses for this program only, never for whatever the person is writing in. Whether macOS would send real ones here
+                    // is in its log: process == "WindowServer" AND eventMessage CONTAINS "keyboardFocus".
+                    func press(_ t: String, _ code: CGKeyCode = 0) {
+                        for down in [true, false] {
+                            let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
+                            if code == 0 { e?.keyboardSetUnicodeString(stringLength: t.utf16.count, unicodeString: Array(t.utf16)) }
+                            if let e, let k = NSEvent(cgEvent: e) { NSApp.sendEvent(k) }
+                        }
+                    }
+                    Notices.shared.add(n)
+                    after(1) { notch.show() }
+                    after(2) { Answer.shared.start(n) }
+                    var typed = 0
+                    let timer = Timer(timeInterval: 0.02, repeats: true) { timer in
+                        guard Answer.shared.ready else { return }
+                        timer.invalidate(); print(t(), "ready")
+                        for (s, k) in [(0.15, "о"), (0.3, "к")] { after(s) { press(k); typed += 1; after(0.1) { print(t(), "typed \(typed), in the field:", Answer.shared.words, "| cursor there", Answer.shared.writing) } } }
+                        after(0.6) { if Answer.shared.words == "ок" { press("", 36) } else { print(t(), "the keys went elsewhere"); notch.hide() } }
+                        after(3) { print(t(), "open", NotchState.shared.open) }
+                    }
+                    RunLoop.main.add(timer, forMode: .common)
+                case "тихо":
+                    Notices.shared.add(n)
+                    after(1) { notch.show(); print(t(), "card open") }
+                    for s in [3.0, 5, 7, 9] { after(s) { print(t(), "field", Notices.shared.fresh?.reply == true) } }
+                    after(10) { notch.hide() }
+                case "сразу": w.answer(n, "ответ сразу 🎉") { print(t(), "sent", $0) }
+                case "долго": after(3.5) { w.hold(n) { print(t(), "held", $0) } }; after(12) { w.answer(n, "ответ через двенадцать секунд") { print(t(), "sent", $0) } }
+                case "бросить": after(1) { w.hold(n) { print(t(), "held", $0) } }; after(4) { w.release(); print(t(), "let go") }
+                case "прочитать": after(1) { w.markRead(n) { print(t(), "read", $0) } }
+                case "чужой": var o = n; o.title = "Другой чат"; w.answer(o, "не туда") { print(t(), "sent to another chat", $0) }
+                case "выход": after(1) { w.hold(n) { print(t(), "held", $0); w.stop(); print(t(), "stopped"); exit(0) } }
+                default: break
+                }
+            }
+        }
+        w.check(true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 90) { exit(0) }
+        NSApp.run() // key presses need it
+    }
+}
+#endif

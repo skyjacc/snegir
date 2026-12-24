@@ -22,7 +22,7 @@ Somebody wants a monthly payment for a rectangle that opens under your notch. So
 
 **Trackpad.** Hold right ⌘ and the trackpad becomes a remote. Slide along the edges for volume and brightness and feel light taps on the way, press the buttons at the top, draw a shape to run anything you like. Let go and it is a trackpad again. You can teach it shapes of your own and give every app its own layout.
 
-**Notch.** Point at it for music with cover art, your next meetings, a timer, a file shelf, notes and recent clips. Drag files to it to keep them on the shelf or send them with AirDrop at once. Notifications arrive as a quiet line beside the notch and open into a card when you point at them.
+**Notch.** Point at it for music with cover art, a row for every app that plays something, your next meetings, a timer, a file shelf, notes and recent clips. Drag files to it to keep them on the shelf or send them with AirDrop at once. When a notification arrives the notch comes down a little, so you can read it without touching the mouse. Point at it to open the card, and if the app allows replies in its notifications, as Telegram does, answer right there.
 
 **Windows.** Drag to an edge, or press ⌃⌥ with the arrows. Halves, thirds, quarters, the next display. Hold ⌃⌥ to move a window from anywhere.
 
@@ -51,7 +51,7 @@ You need macOS 14 or newer and a Mac with Apple silicon.
 
 It downloads the code to the `Snegir` folder in your home folder, builds the app, puts it into Applications and opens it. If macOS offers to install the Command Line Tools, agree, wait, and paste the line again. Xcode is not needed.
 
-Then turn Snegir on in System Settings, Privacy & Security, Accessibility. It needs this to see the trackpad key, move windows and paste for you.
+Then turn Snegir on in System Settings, Privacy & Security, Accessibility. It needs this to see the trackpad key, move windows and paste for you. The **Permissions** page in Snegir's settings shows everything macOS can allow, and what each one is for.
 
 To update, paste the same line again and turn the permission on once more: macOS ties it to one build. If you update from the `.dmg`, the switch still looks on but does nothing. Snegir notices that and offers a **Fix** button.
 

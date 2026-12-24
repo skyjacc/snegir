@@ -65,7 +65,10 @@ final class LevelKeys {
         guard let (key, down) = Self.key(e) else { return false }
         let s: Slider = if case .turn(let s, _, _) = key { s } else { .volume }
         guard Self.able.withLock({ $0.contains(s) }) else { Self.check(); return false }
-        if down { DispatchQueue.main.async { self.press(key) } }
+        if down {
+            let done = Journal.began("level.key", slow: 0.1) // until the main thread gets to it
+            DispatchQueue.main.async { self.press(key); done(true) }
+        }
         return true
     }
 

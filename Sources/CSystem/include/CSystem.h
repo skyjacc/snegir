@@ -34,6 +34,9 @@ void SNTouchStop(void);
 /// One knock of every trackpad that can. False when none did.
 bool SNTick(int32_t strength);
 
+/// Return addresses of another thread of this program, the innermost first. The thread stands still for some microseconds.
+int SNStack(uint32_t thread, uintptr_t low, uintptr_t high, uintptr_t *out, int most);
+
 bool SNGetBrightness(float *value);
 bool SNSetBrightness(float value);
 

@@ -72,7 +72,10 @@ final class ClipStore: ObservableObject {
     private var timer: Timer?
     private let folder = Store.folder.appendingPathComponent("clips")
     private var file: URL { folder.appendingPathComponent("clips.json") }
-    private var images: [String: NSImage] = [:]
+    /// A copied screen takes 20 MB when it is unpacked, so only small versions are kept, and not without end.
+    private let images: NSCache<NSString, NSImage> = { let c = NSCache<NSString, NSImage>(); c.totalCostLimit = 40_000_000; return c }()
+    static let sides = [360, 1000]
+    private let painter = DispatchQueue(label: "app.snegir.pictures", qos: .userInitiated)
 
     private init() {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -103,8 +106,8 @@ final class ClipStore: ObservableObject {
         if wait { if let c = read(app: app) { add(c) }; return }
         // Reading can block while macOS asks for permission or a program prepares the data.
         reader.async { [weak self] in
-            guard let c = self?.read(app: app) else { return }
-            DispatchQueue.main.async { self?.add(c) }
+            guard let c = Journal.time("clip.read", slow: 0.5, { self?.read(app: app) }) else { return }
+            DispatchQueue.main.async { Journal.time("clip.add") { self?.add(c) } }
         }
     }
 
@@ -157,7 +160,8 @@ final class ClipStore: ObservableObject {
         reading = true
         let file = folder.appendingPathComponent(n)
         quiet.async { [weak self] in
-            let words = Reading.words(in: file)
+            let done = Journal.began("clip.words", slow: 10), words = Reading.words(in: file)
+            done(words != nil)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.reading = false
@@ -169,7 +173,7 @@ final class ClipStore: ObservableObject {
 
     private func drop(_ c: Clip) {
         guard let n = c.image else { return }
-        images[n] = nil
+        for s in ClipStore.sides { images.removeObject(forKey: "\(s) \(n)" as NSString) }
         try? FileManager.default.removeItem(at: folder.appendingPathComponent(n))
     }
 
@@ -183,12 +187,22 @@ final class ClipStore: ObservableObject {
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 
-    func picture(_ c: Clip) -> NSImage? {
-        guard let n = c.image else { return nil }
-        if let i = images[n] { return i }
-        let i = NSImage(contentsOf: folder.appendingPathComponent(n))
-        images[n] = i
-        return i
+    /// What is there already. Unpacking a big picture takes a fifth of a second, so the main thread never does it.
+    func picture(_ c: Clip, side: Int) -> NSImage? { c.image.flatMap { images.object(forKey: "\(side) \($0)" as NSString) } }
+
+    func paint(_ c: Clip, side: Int, _ done: @escaping (NSImage?) -> Void) {
+        guard let n = c.image else { done(nil); return }
+        painter.async { [images, folder] in
+            let i = images.object(forKey: "\(side) \(n)" as NSString) ?? Journal.time("clip.picture", slow: 0.5) { Self.small(folder.appendingPathComponent(n), side) }
+            if let i { images.setObject(i, forKey: "\(side) \(n)" as NSString, cost: Int(i.size.width * i.size.height) * 4) }
+            DispatchQueue.main.async { done(i) }
+        }
+    }
+
+    private static func small(_ file: URL, _ side: Int) -> NSImage? {
+        guard let src = CGImageSourceCreateWithURL(file as CFURL, nil),
+              let i = CGImageSourceCreateThumbnailAtIndex(src, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: side, kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else { return nil }
+        return NSImage(cgImage: i, size: CGSize(width: i.width, height: i.height))
     }
 
     func copy(_ c: Clip, plain: Bool = false, text: String? = nil) {
@@ -279,7 +293,7 @@ struct ClipPreview: View {
     var body: some View {
         switch clip.kind {
         case .image:
-            if let i = ClipStore.shared.picture(clip) { Image(nsImage: i).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 6)) } else { Text(clip.title) }
+            ClipPicture(clip: clip, side: ClipStore.sides[lines > 4 ? 1 : 0])
         case .color:
             HStack(spacing: 8) {
                 RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color(hex: clip.text) ?? .clear).overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.white.opacity(0.2)))
@@ -290,6 +304,25 @@ struct ClipPreview: View {
             Text(clip.title.prefix(600).trimmingCharacters(in: .whitespacesAndNewlines))
                 .font(.system(size: 13, design: clip.kind == .code ? .monospaced : .default)).lineLimit(lines).multilineTextAlignment(.leading)
         }
+    }
+}
+
+/// Shows the size first and the picture as soon as it is unpacked.
+private struct ClipPicture: View {
+    let clip: Clip
+    let side: Int
+    @State private var image: NSImage?
+    var body: some View {
+        Group {
+            if let i = image ?? ClipStore.shared.picture(clip, side: side) { Image(nsImage: i).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 6)) } else { Text(clip.title).font(.system(size: 13)) }
+        }
+        .onAppear { load() }
+        .onChange(of: clip.id) { image = nil; load() }
+    }
+    private func load() {
+        let id = clip.id
+        // Held here as well: macOS empties the cache when memory runs short.
+        if let i = ClipStore.shared.picture(clip, side: side) { image = i } else { ClipStore.shared.paint(clip, side: side) { if id == clip.id { image = $0 } } }
     }
 }
 
@@ -324,23 +357,43 @@ final class ClipPanel: NSObject, NSWindowDelegate {
     private var panel: Panel?
     private var monitor: Any?
 
+    var ready: Bool { panel != nil }
+    var visible: Bool { panel?.isVisible == true }
     func toggle() { panel?.isVisible == true ? close() : open() }
+
+    /// The first time everything in the window has to be made, which takes half a second on a busy Mac.
+    /// Called while nobody touches anything, so that the window comes at once later.
+    func prepare() {
+        guard panel == nil, Store.shared.s.clipboard else { return }
+        make()
+        if let panel { Journal.time("clips.prepare", slow: 1) { Self.warm(panel) } }
+    }
+
+    /// Lays out and draws a window that is not on the screen.
+    static func warm(_ w: NSWindow) {
+        guard let v = w.contentView else { return }
+        v.layoutSubtreeIfNeeded()
+        if let r = v.bitmapImageRepForCachingDisplay(in: v.bounds) { v.cacheDisplay(in: v.bounds, to: r) }
+    }
+
+    private func make() {
+        let p = Panel(contentRect: CGRect(x: 0, y: 0, width: 760, height: 480), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.level = .modalPanel
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        p.hidesOnDeactivate = false
+        p.isReleasedWhenClosed = false
+        p.delegate = self
+        p.contentView = NSHostingView(rootView: ClipPanelView(state: state, choose: { [weak self] in self?.choose() }))
+        panel = p
+    }
 
     func open() {
         guard Store.shared.s.clipboard else { return }
-        if panel == nil {
-            let p = Panel(contentRect: CGRect(x: 0, y: 0, width: 760, height: 480), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-            p.isOpaque = false
-            p.backgroundColor = .clear
-            p.hasShadow = true
-            p.level = .modalPanel
-            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-            p.hidesOnDeactivate = false
-            p.isReleasedWhenClosed = false
-            p.delegate = self
-            p.contentView = NSHostingView(rootView: ClipPanelView(state: state, choose: { [weak self] in self?.choose() }))
-            panel = p
-        }
+        Journal.step("the clipboard opens")
+        if panel == nil { make() }
         state.query = ""; state.kind = nil; state.source = nil; state.index = 0; state.opened += 1
         let mouse = NSEvent.mouseLocation
         if let v = (NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main)?.visibleFrame {

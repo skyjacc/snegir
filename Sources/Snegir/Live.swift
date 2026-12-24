@@ -12,17 +12,69 @@ struct Track: Decodable, Equatable {
     var elapsed: Double?
     var stamp: Double?     // seconds since 1970 when `elapsed` was true
     var playing: Bool
+    var id: Int?           // the process that plays it
+    /// The one macOS sends media keys to.
+    var main: Bool?
+    var next: Bool?
+    var previous: Bool?
+
+    var key: Int { id ?? 0 }
+    func elapsed(at now: Date) -> Double {
+        let passed = playing ? max(0, now.timeIntervalSince1970 - (stamp ?? now.timeIntervalSince1970)) : 0
+        return min(duration ?? .infinity, (elapsed ?? 0) + passed)
+    }
+
+    /// Programs that can be asked by name, should the helper be unable to.
+    static let scriptable: Set = ["com.spotify.client", "com.apple.Music", "com.apple.TV"]
 }
 
-/// Reads the current track. Since macOS 15.4 only Apple's own processes may ask MediaRemote,
-/// so a small script runs inside `osascript` and prints a line whenever something changes.
+enum Order: String {
+    case toggle = "playpause", next = "next track", previous = "previous track"
+    var word: String { switch self { case .toggle: "toggle"; case .next: "next"; case .previous: "previous" } }
+    var key: Sys { switch self { case .toggle: .playPause; case .next: .next; case .previous: .previous } }
+}
+
+/// Reads what every program plays. Since macOS 15.4 only Apple's own processes may ask MediaRemote,
+/// so `helper/Players.m` runs inside `perl` and prints a line whenever something changes.
+/// Should that ever stop working, a small script inside `osascript` still tells about the active player.
 final class NowPlaying: ObservableObject {
     static let shared = NowPlaying()
-    @Published var track: Track? { didSet { if track?.title != oldValue?.title || track?.artist != oldValue?.artist || track?.app != oldValue?.app { lookForArt() } } }
-    @Published var art: NSImage?
+    @Published private(set) var players: [Track] = []
+    @Published private var covers: [Int: (title: String?, image: NSImage)] = [:]
+    private var icons: [String: NSImage] = [:]
     private var process: Process?
+    private var input: FileHandle?
+    /// Whether the helper can order a player that is not the active one.
+    private(set) var able = false
+    var waiting: Bool { !asked.isEmpty }
+    private var asked: [Int: (order: Order, done: (Bool) -> Void)] = [:]
     private var buffer = Data()
     private var wanted = false
+    private var simple = NowPlaying.helper == nil
+    /// Lines from the helper that were understood, and those that were not.
+    private(set) var heard = 0, lost = 0
+
+    /// The one shown beside the closed notch.
+    var track: Track? {
+        get { players.first { $0.playing && $0.main != false } ?? players.first(where: \.playing) ?? players.first { $0.main != false } ?? players.first }
+        set { set(newValue.map { [$0] } ?? []) }
+    }
+    var art: NSImage? {
+        get { track.flatMap(art) }
+        set { if let t = track { covers[t.key] = newValue.map { (t.title, $0) } } }
+    }
+    func art(_ t: Track) -> NSImage? { covers[t.key].flatMap { $0.title == t.title ? $0.image : nil } }
+
+    func set(_ new: [Track]) {
+        let all = Self.merge(players, new.filter { $0.title?.isEmpty == false })
+        guard all != players else { return }
+        players = all
+        if covers.keys.contains(where: { k in !all.contains { $0.key == k } }) { covers = covers.filter { k, _ in all.contains { $0.key == k } } }
+    }
+    /// Rows keep their places, so that a button does not move away from under the mouse. New ones come first.
+    static func merge(_ old: [Track], _ new: [Track]) -> [Track] {
+        new.filter { n in !old.contains { $0.key == n.key } } + old.compactMap { o in new.first { $0.key == o.key } }
+    }
 
     private static let script = """
     function run(){
@@ -46,87 +98,120 @@ final class NowPlaying: ObservableObject {
     }
     """
 
+    private static let loader = "my $l=DynaLoader::dl_load_file($ARGV[0],0) or exit 1; my $s=DynaLoader::dl_find_symbol($l,'snegir_players') or exit 1; DynaLoader::dl_install_xsub('main::go',$s); go();"
+
     func start() {
         wanted = true
         guard process == nil else { return }
-        let p = Process(), pipe = Pipe()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        p.arguments = ["-l", "JavaScript", "-e", Self.script]
+        let p = Process(), pipe = Pipe(), began = Date()
+        if !simple, let helper = Self.helper {
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+            p.arguments = ["-MDynaLoader", "-e", Self.loader, helper]
+        } else {
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            p.arguments = ["-l", "JavaScript", "-e", Self.script]
+        }
+        let orders = Pipe()
+        _ = fcntl(orders.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        p.standardInput = orders // the helper ends when this closes, also when Snegir is killed
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
         pipe.fileHandleForReading.readabilityHandler = { h in
             let d = h.availableData
             if d.isEmpty { h.readabilityHandler = nil; return }
-            DispatchQueue.main.async { NowPlaying.shared.feed(d) }
+            DispatchQueue.main.async { Journal.time("players.read") { NowPlaying.shared.feed(d) } }
         }
         p.terminationHandler = { _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
+            let early = Date().timeIntervalSince(began) < 5
+            Journal.note("players", "the helper has ended\(early ? " at once" : "")")
+            DispatchQueue.main.asyncAfter(deadline: .now() + (early ? 1 : 10)) {
                 let me = NowPlaying.shared
                 me.process = nil
+                me.input = nil
+                me.able = false
+                me.asked = [:]
+                me.buffer = Data()
+                if early, me.wanted { me.simple.toggle() }
                 if me.wanted { me.start() }
             }
         }
-        do { try p.run(); process = p } catch { process = nil }
+        do { try p.run(); process = p; input = orders.fileHandleForWriting } catch { process = nil }
     }
 
     func stop() {
         wanted = false
-        process?.terminate()
-        track = nil
+        // The helper leaves by itself then, after finishing what it does. The script looks for its parent only.
+        if able { try? input?.close(); input = nil } else { process?.terminate() }
+        set([])
     }
 
-    private func feed(_ d: Data) {
+    private struct Cover: Decodable { var id: Int; var title: String; var art: Data }
+    private struct Answer: Decodable { var id: Int; var sent: Bool }
+    private struct Hello: Decodable { var able: Bool }
+
+    func feed(_ d: Data) {
         buffer.append(d)
         while let i = buffer.firstIndex(of: 10) {
-            let line = buffer[buffer.startIndex..<i]
+            let line = Data(buffer[buffer.startIndex..<i]), read = JSONDecoder()
             buffer = Data(buffer[(i + 1)...])
-            if let t = try? JSONDecoder().decode(Track.self, from: Data(line)) { track = t.title == nil ? nil : t }
+            heard += 1
+            if let all = try? read.decode([Track].self, from: line) { set(all) }
+            else if let c = try? read.decode(Cover.self, from: line) { if let i = Self.small(c.art) { covers[c.id] = (c.title, i) } }
+            else if let a = try? read.decode(Answer.self, from: line) { answered(a.id, a.sent) }
+            else if let h = try? read.decode(Hello.self, from: line) { able = h.able }
+            else if let t = try? read.decode(Track.self, from: line) { set([t]) }
+            else { heard -= 1; lost += 1 }
         }
     }
 
-    func elapsed(at now: Date) -> Double {
-        guard let t = track, let e = t.elapsed else { return 0 }
-        let passed = t.playing ? max(0, now.timeIntervalSince1970 - (t.stamp ?? now.timeIntervalSince1970)) : 0
-        return min(t.duration ?? .infinity, e + passed)
+    // MARK: Orders
+
+    func obeys(_ t: Track) -> Bool { t.main != false || able || Track.scriptable.contains(t.app ?? "") }
+
+    /// macOS gives media keys to the active player only. For another one the helper changes the active player for a moment.
+    func order(_ o: Order, _ t: Track) {
+        if t.main != false { Run.act(.sys(o.key)); return }
+        guard able, let input else { ask(o, t); return }
+        guard asked[t.key] == nil else { return } // still busy with the last press
+        asked[t.key] = (o, Journal.began("players.order"))
+        do { try input.write(contentsOf: Data("\(t.key) \(o.word)\n".utf8)) } catch { answered(t.key, false) }
+    }
+
+    private func answered(_ id: Int, _ sent: Bool) {
+        guard let a = asked.removeValue(forKey: id) else { return }
+        a.done(sent)
+        if !sent, let t = players.first(where: { $0.key == id }) { ask(a.order, t) }
+    }
+
+    /// The other way: by name if the program can be asked, or by opening it.
+    private func ask(_ o: Order, _ t: Track) {
+        guard let id = t.app, Track.scriptable.contains(id) else { show(t); return }
+        let p = Process(), done = Journal.began("players.ask")
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", "tell application id \"\(id)\" to \(o.rawValue)"]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        p.terminationHandler = { q in
+            done(q.terminationStatus == 0)
+            guard q.terminationStatus != 0 else { return }
+            let refused = Grant(Permissions.automation(id, ask: false)) == .off
+            DispatchQueue.main.async { if refused { Permissions.shared.open() } else { self.show(t) } }
+        }
+        try? p.run()
+    }
+
+    func show(_ t: Track) {
+        guard let id = t.app, let u = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return }
+        NotchState.shared.close()
+        NSWorkspace.shared.openApplication(at: u, configuration: .init())
     }
 
     // MARK: Cover
 
-    /// Programs often announce a track before its cover, so this looks a few times.
-    private func lookForArt() {
-        art = nil
-        guard wanted, let t = track, t.title != nil else { return }
-        for delay in [0.2, 1.5, 4] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, self.track?.title == t.title, self.track?.artist == t.artist, self.track?.app == t.app else { return }
-                DispatchQueue.global(qos: .utility).async {
-                    guard let found = Self.cover(), found.title == t.title else { return }
-                    let image = Self.small(found.data)
-                    DispatchQueue.main.async { if self.track?.title == t.title, self.track?.artist == t.artist, let image { self.art = image } }
-                }
-            }
-        }
-    }
-
-    private static let helper: String? = {
-        let own = (Bundle.main.privateFrameworksPath ?? "") + "/Artwork.dylib"
-        return FileManager.default.fileExists(atPath: own) ? own : ProcessInfo.processInfo.environment["SNEGIR_ARTWORK"]
+    static let helper: String? = {
+        let own = (Bundle.main.privateFrameworksPath ?? "") + "/Players.dylib"
+        return FileManager.default.fileExists(atPath: own) ? own : ProcessInfo.processInfo.environment["SNEGIR_PLAYERS"]
     }()
-
-    /// Asks macOS itself. Nothing is looked up on the internet.
-    static func cover() -> (title: String, data: Data)? {
-        guard let helper else { return nil }
-        let p = Process(), pipe = Pipe()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
-        p.arguments = ["-MDynaLoader", "-e", "my $l=DynaLoader::dl_load_file($ARGV[0],0) or exit 1; my $s=DynaLoader::dl_find_symbol($l,'snegir_artwork') or exit 1; DynaLoader::dl_install_xsub('main::go',$s); go();", helper]
-        p.standardOutput = pipe
-        p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return nil }
-        let d = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        guard let i = d.firstIndex(of: 10), let title = String(data: d[..<i], encoding: .utf8) else { return nil }
-        return (title, Data(d[(i + 1)...]))
-    }
 
     /// Covers can be huge; the notch shows 104 points.
     static func small(_ d: Data) -> NSImage? {
@@ -135,9 +220,14 @@ final class NowPlaying: ObservableObject {
         return NSImage(cgImage: c, size: CGSize(width: c.width / 2, height: c.height / 2))
     }
 
-    var icon: NSImage? {
-        guard let id = track?.app, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return nil }
-        return NSWorkspace.shared.icon(forFile: url.path)
+    var icon: NSImage? { track.flatMap(icon) }
+    func icon(_ t: Track) -> NSImage? {
+        guard let id = t.app else { return nil }
+        if let i = icons[id] { return i }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return nil }
+        let i = NSWorkspace.shared.icon(forFile: url.path)
+        icons[id] = i
+        return i
     }
 }
 

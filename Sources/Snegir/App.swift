@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func applicationDidFinishLaunching(_ n: Notification) {
         AppDelegate.shared = self
         _ = Store.shared // sets the language
+        Journal.shared.check(Store.shared.s.journal)
         Access.shared.remember()
         // A program that does not answer must not hold us up for the default six seconds.
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.25)
@@ -34,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let center = NotificationCenter.default
         center.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in self?.notch.place(); LevelKeys.check() }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Journal.note("wake")
             // Trackpads go quiet after sleep until they are opened again.
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.touching = false; self?.apply() }
         }
@@ -41,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let first = "launchedBefore"
         if !UserDefaults.standard.bool(forKey: first) || !AXIsProcessTrusted() {
             UserDefaults.standard.set(true, forKey: first)
+            Router.shared.page = .access
             openSettings()
         }
         Access.shared.goOn()
@@ -52,21 +55,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         pad.stopTouches()
         notch.stop()
         Store.shared.save()
+        Journal.shared.stop()
     }
 
     func applicationShouldHandleReopen(_ s: NSApplication, hasVisibleWindows: Bool) -> Bool { openSettings(); return false }
 
     private func checkAccess() {
         let ok = AXIsProcessTrusted()
-        if Access.shared.accessibility != ok { Access.shared.accessibility = ok }
+        if Access.shared.accessibility != ok { Access.shared.accessibility = ok; Journal.note("access", ok ? "on" : "off") }
         if ok { Access.shared.granted() }
         Notices.shared.watcher.check(Store.shared.s.notch && Store.shared.s.notices)
+        if ok, tap.quiet() > 2 { clips.prepare() }
         if ok != tap.running { if ok { apply() } else { tap.stop() } }
     }
 
     /// Starts and stops the parts to match the settings.
     func apply() {
         let s = Store.shared.s
+        Journal.shared.check(s.journal)
         if menuLanguage != Language.current { makeMainMenu() }
         gate.withLock { $0.rules = Gate.Rules(s) }
         if s.pad || s.windows || s.clipboard || s.levelKeys { _ = tap.start() } else { tap.stop() }
@@ -80,7 +86,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if s.clipboard { ClipStore.shared.start(); ClipStore.shared.readPictures() } else { ClipStore.shared.stop() }
 
         var keys: [(KeyCombo, () -> Void)] = []
-        if s.windows { for (snap, k) in s.hotkeys { keys.append((k, { WindowMover.snapFront(snap) })) } }
+        if s.windows { for (snap, k) in s.hotkeys { keys.append((k, { Journal.time("window.snap") { WindowMover.snapFront(snap) } })) } }
         if s.clipboard { keys.append((KeyCombo(key: kVK_ANSI_V, command: true, control: true), { [weak self] in self?.clips.toggle() })) }
         Hotkeys.shared.set(keys)
     }
@@ -152,6 +158,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc private func quit() { NSApp.terminate(nil) }
 
     @objc func openSettings() {
+        Journal.step("the settings open")
         if window == nil {
             let w = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 920, height: 700), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
             w.title = tr("Снегирь")
@@ -187,7 +194,12 @@ enum Main {
     static func main() {
         if CommandLine.arguments.contains("--selftest") { exit(SelfTest.run() ? 0 : 1) }
         if let i = CommandLine.arguments.firstIndex(of: "--read"), CommandLine.arguments.count > i + 1 {
-            alarm(Reading.limit) // ends by itself even when Snegir has quit meanwhile
+            alarm(Reading.limit)
+            // Nobody waits for the words any more once Snegir has quit.
+            let gone = DispatchSource.makeProcessSource(identifier: getppid(), eventMask: .exit, queue: .global())
+            gone.setEventHandler { exit(1) }
+            gone.resume()
+            defer { gone.cancel() }
             guard let words = Reading.read(CommandLine.arguments[i + 1]) else { exit(1) }
             FileHandle.standardOutput.write(Data(words.utf8))
             return
@@ -200,6 +212,7 @@ enum Main {
             return
         }
         #if DEBUG
+        if CommandLine.arguments.contains("--replycheck") { app.setActivationPolicy(.accessory); ReplyCheck.run(); return }
         if let i = CommandLine.arguments.firstIndex(of: "--promo") { app.setActivationPolicy(.prohibited); Promo.run(Array(CommandLine.arguments.dropFirst(i + 1))); return }
         #endif
         app.setActivationPolicy(.accessory)

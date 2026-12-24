@@ -6,11 +6,12 @@ import ServiceManagement
 import SwiftUI
 
 enum Page: String, CaseIterable, Identifiable {
-    case home, pad, notch, windows, clipboard, health
+    case home, access, pad, notch, windows, clipboard, health
     var id: String { rawValue }
     var title: String {
         switch self {
         case .home: tr("Обзор")
+        case .access: tr("Разрешения")
         case .pad: tr("Трекпад")
         case .notch: tr("Чёлка")
         case .windows: tr("Окна")
@@ -21,6 +22,7 @@ enum Page: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .home: "house"
+        case .access: "checkmark.shield"
         case .pad: "hand.draw"
         case .notch: "macbook"
         case .windows: "rectangle.split.2x1"
@@ -74,21 +76,24 @@ final class Access: ObservableObject {
         if UserDefaults.standard.string(forKey: Self.last) != Self.build { UserDefaults.standard.set(Self.build, forKey: Self.last) }
     }
 
-    /// Removes our own dead entry and starts again, which puts a fresh one on the list. Turning it on is up to the person.
-    func repair() {
+    /// What the button beside the permission does.
+    func fix() { if outdated { repair() } else { ask() } }
+
+    /// Waits until Snegir has quit, removes its own entries and starts it again.
+    static let repairing = """
+    pid=$1; id=$2; app=$3; shift 3
+    while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+    for s in "$@"; do /usr/bin/tccutil reset "$s" "$id"; done >/dev/null 2>&1
+    exec /usr/bin/open "$app"
+    """
+
+    /// Removes our own dead entries and starts again, which puts a fresh one on the list. Turning it on is up to the person.
+    func repair(all: Bool = false) {
         guard let id = Bundle.main.bundleIdentifier, Bundle.main.bundlePath.hasSuffix(".app") else { return ask() }
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-        p.arguments = ["reset", "Accessibility", id]
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", Self.repairing, "sh", "\(ProcessInfo.processInfo.processIdentifier)", id, Bundle.main.bundlePath] + (all ? ["Accessibility", "AppleEvents", "Calendar"] : ["Accessibility"])
         guard (try? p.run()) != nil else { return ask() }
-        p.waitUntilExit()
-        guard p.terminationStatus == 0 else { return ask() }
-        let next = Process()
-        next.executableURL = URL(fileURLWithPath: "/bin/sh")
-        next.arguments = ["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; exec /usr/bin/open \"$2\"", "sh", "\(ProcessInfo.processInfo.processIdentifier)", Bundle.main.bundlePath]
-        guard (try? next.run()) != nil else { return ask() }
         UserDefaults.standard.removeObject(forKey: Self.last)
         UserDefaults.standard.set(true, forKey: Self.asking)
         NSApp.terminate(nil)
@@ -110,12 +115,13 @@ final class Access: ObservableObject {
 
 final class Router: ObservableObject {
     static let shared = Router()
-    @Published var page: Page = .home
+    @Published var page: Page = .home { didSet { Journal.step("page \(page.rawValue)") } }
 }
 
 struct SettingsView: View {
     @ObservedObject var router = Router.shared
     @ObservedObject var store = Store.shared
+    @ObservedObject var access = Access.shared
     @Environment(\.accessibilityReduceTransparency) private var solid
     static let least = CGSize(width: 860, height: 640)
 
@@ -135,6 +141,7 @@ struct SettingsView: View {
                             Image(systemName: p.icon).frame(width: 22)
                             Text(p.title)
                             Spacer()
+                            if p == .access, !access.accessibility { Circle().fill(.orange).frame(width: 7, height: 7).accessibilityLabel(tr("Нужно разрешение")) }
                         }
                         .font(.system(size: 14, weight: router.page == p ? .semibold : .regular))
                         .padding(.horizontal, 10).frame(height: 34)
@@ -153,6 +160,7 @@ struct SettingsView: View {
                     Text(router.page.title).font(.system(size: 28, weight: .bold))
                     switch router.page {
                     case .home: HomePage()
+                    case .access: AccessPage()
                     case .pad: PadPage()
                     case .notch: NotchPage()
                     case .windows: WindowsPage()
@@ -171,7 +179,7 @@ struct SettingsView: View {
     }
 }
 
-private struct Card<V: View>: View {
+struct Card<V: View>: View {
     var title: String?
     @ViewBuilder var content: V
     var body: some View {
@@ -185,7 +193,7 @@ private struct Card<V: View>: View {
     }
 }
 
-private struct Row<V: View>: View {
+struct Row<V: View>: View {
     var title: String
     var note: String?
     @ViewBuilder var control: V
@@ -216,7 +224,7 @@ private struct AccessBanner: View {
                     Text(access.outdated ? tr("Переключатель может выглядеть включённым, но он от прошлой версии. Снегирь уберёт старую запись и перезапустится, останется включить новую.") : tr("Без него Снегирь не видит клавишу трекпада, не двигает окна и не нажимает ⌘V за тебя.")).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
-                Button(access.outdated ? tr("Починить") : tr("Открыть настройки")) { if access.outdated { access.repair() } else { access.ask() } }.buttonStyle(.plain).padding(.horizontal, 14).frame(height: 32)
+                Button(access.outdated ? tr("Починить") : tr("Открыть настройки")) { access.fix() }.buttonStyle(.plain).padding(.horizontal, 14).frame(height: 32)
                     .background(Capsule().fill(Look.onAccent)).foregroundStyle(Look.accent).font(.system(size: 13, weight: .semibold))
             }
             .padding(16).foregroundStyle(Look.onAccent)
@@ -638,7 +646,11 @@ private struct NotchPage: View {
             Divider()
             toggle(tr("Показывать события по бокам"), tr("Музыка, таймер, зарядка, громкость с трекпада."), $store.s.notchLive)
             Divider()
-            toggle(tr("Уведомления в чёлке"), tr("Вместо баннера в углу: строчка у чёлки, под мышкой карточка. В Центре уведомлений всё остаётся. Предупреждения с кнопками по-прежнему показывает macOS."), $store.s.notices)
+            toggle(tr("Уведомления в чёлке"), tr("Вместо баннера в углу. Под мышкой открывается карточка. В Центре уведомлений всё остаётся. Предупреждения с кнопками по-прежнему показывает macOS."), $store.s.notices)
+            if store.s.notices {
+                Divider()
+                toggle(tr("Сразу показывать текст"), tr("Чёлка сама чуть опускается, и текст видно без мышки. Иначе приходит только строчка."), $store.s.noticeText)
+            }
         }
         CalendarCard()
         Card(title: tr("Внутри")) {
@@ -732,6 +744,7 @@ private struct WindowsPage: View {
 }
 
 private struct HealthPage: View {
+    @ObservedObject var store = Store.shared
     @ObservedObject var health = Health.shared
     @State private var copied = false
     var body: some View {
@@ -751,6 +764,22 @@ private struct HealthPage: View {
                 Divider()
                 row(tr("Нагрев"), nil, health.heat)
             }
+            Card(title: tr("Журнал разработчика")) {
+                Row(title: tr("Вести журнал"), note: tr("Целый день пишет в файл нагрузку, время работы функций и место каждого зависания. Без текстов и названий программ, хранит неделю, никуда не отправляет.")) {
+                    Toggle(tr("Вести журнал"), isOn: $store.s.journal).labelsHidden().toggleStyle(.switch)
+                }
+                if Journal.running {
+                    let j = Journal.now, own = j.freezes.filter(\.ours).count
+                    Divider()
+                    row(tr("Зависания"), j.freezes.last.map { tr("Последнее в \($0.date.formatted(date: .omitted, time: .standard)). Из-за Снегиря: \(own)") } ?? tr("Пока ни одного"), "\(j.freezes.count)")
+                    if let slow = j.counts.max(by: { $0.value.worst < $1.value.worst }), slow.value.worst > 0 {
+                        Divider()
+                        row(tr("Самая долгая функция"), slow.key, tr("\(f(slow.value.worst * 1000)) мс"))
+                    }
+                    Divider()
+                    Row(title: tr("Файл журнала"), note: nil) { Button(tr("Показать")) { NSWorkspace.shared.activateFileViewerSelecting([Journal.today]) } }
+                }
+            }
             HStack(spacing: 14) {
                 Button(copied ? tr("Скопировано") : tr("Скопировать отчёт")) {
                     NSPasteboard.general.clearContents()
@@ -758,7 +787,7 @@ private struct HealthPage: View {
                     copied = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
                 }
-                Text(tr("Замеры идут, только пока открыта эта страница.")).font(.system(size: 12)).foregroundStyle(.secondary)
+                Text(store.s.journal ? tr("Отчёт включает и журнал.") : tr("Замеры идут, только пока открыта эта страница.")).font(.system(size: 12)).foregroundStyle(.secondary)
             }
         }
         .onAppear { health.start() }

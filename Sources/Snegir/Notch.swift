@@ -49,10 +49,13 @@ final class NotchState: ObservableObject {
     var still = false
     private var clear: DispatchWorkItem?
     var close: () -> Void = {}
+    var takeKeys: () -> Void = {}
 
     /// Room beside the notch for the line about a notification.
     static let noticeWings: (left: CGFloat, right: CGFloat) = (42, 184)
     var bar: CGFloat { max(34, size.height + 2) }
+    /// How far the closed notch comes down for the notification it shows; nil when a line is enough.
+    var drop: CGSize? { Notices.shared.fresh.flatMap { NoticeDrop.size($0, notch: size) } }
     var openSize: CGSize {
         guard peek, let n = Notices.shared.fresh else { return NotchView.openSize }
         return CGSize(width: NoticeCard.width, height: NoticeCard.height(n, bar: bar))
@@ -82,12 +85,16 @@ final class NotchController {
     private var opening: DispatchWorkItem?
     private var dragCount = NSPasteboard(name: .drag).changeCount
     private var screen: NSScreen?
+    /// The notification that came down right over the mouse. It stays out of the way until the mouse has left it.
+    private var inWay: String?
+    private var met: String?
     private(set) var running = false
 
     func start() {
         guard !running else { return }
         running = true
         state.close = { [weak self] in self?.hide() }
+        state.takeKeys = { [weak self] in self?.panel?.makeKey() }
         let p = KeyPanel(contentRect: CGRect(origin: .zero, size: Self.area), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         p.isOpaque = false
         p.backgroundColor = .clear
@@ -139,7 +146,14 @@ final class NotchController {
         guard let s = screen else { return }
         let p = NSEvent.mouseLocation
         let wings = Notices.shared.fresh == nil ? (left: CGFloat(0), right: CGFloat(0)) : NotchState.noticeWings
-        let small = CGRect(x: s.frame.midX - state.size.width / 2 - wings.left, y: s.frame.maxY - state.size.height, width: state.size.width + wings.left + wings.right, height: state.size.height + 2)
+        var small = CGRect(x: s.frame.midX - state.size.width / 2 - wings.left, y: s.frame.maxY - state.size.height, width: state.size.width + wings.left + wings.right, height: state.size.height + 2)
+        let fresh = Notices.shared.fresh.map { $0.id + $0.title + $0.body }
+        if !state.open, let d = state.drop {
+            let under = CGRect(x: s.frame.midX - d.width / 2, y: s.frame.maxY - d.height, width: d.width, height: d.height + 2)
+            if met != fresh { inWay = under.contains(p) && !small.contains(p) ? fresh : nil } else if !under.contains(p) { inWay = nil }
+            if inWay == nil { small = under }
+        }
+        met = fresh
         if state.open {
             let o = state.openSize
             if state.dropping {
@@ -149,7 +163,10 @@ final class NotchController {
             // A card is narrower than the line it grew from, so the ends of that line still count.
             let w = state.peek ? max(o.width, state.size.width + 2 * NotchState.noticeWings.right) : o.width
             let big = CGRect(x: s.frame.midX - w / 2, y: s.frame.maxY - o.height, width: w, height: o.height + 2).insetBy(dx: -14, dy: -14)
-            if big.contains(p) { closing?.cancel(); closing = nil } else if closing == nil { closeSoon() }
+            if big.contains(p) { closing?.cancel(); closing = nil } else if state.peek, Answer.shared.busy {
+                // Someone is writing: the mouse may go anywhere, and only a click elsewhere with nothing written closes it.
+                if e.type == .leftMouseDown, Answer.shared.words.isEmpty, !Answer.shared.sending { hide() }
+            } else if closing == nil { closeSoon() }
             return
         }
         guard small.contains(p) else { opening?.cancel(); opening = nil; return }
@@ -173,6 +190,7 @@ final class NotchController {
         opening = nil
         closing?.cancel(); closing = nil
         guard running, !state.open else { return }
+        Journal.step("the notch opens")
         panel?.ignoresMouseEvents = false
         state.peek = !whole && Notices.shared.fresh != nil
         Agenda.shared.check(Store.shared.s.calendar)
@@ -187,13 +205,14 @@ final class NotchController {
 
     func hide() {
         closing = nil
+        Answer.shared.reset()
         state.overAirDrop = false
         dragCount = NSPasteboard(name: .drag).changeCount
         panel?.ignoresMouseEvents = true
         panel?.makeFirstResponder(nil)
         if panel?.isKeyWindow == true { panel?.orderOut(nil); panel?.orderFrontRegardless() }
         let read = state.open && state.peek
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.9)) { state.open = false; if read { Notices.shared.dismiss() } }
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.9)) { state.open = false; if read { Notices.shared.dismiss() } else { Notices.shared.resume() } }
     }
 }
 
@@ -253,36 +272,41 @@ struct NotchView: View {
     }
 
     var body: some View {
-        let big = state.openSize, wing = wing
-        let width = state.open ? big.width : state.size.width + wing.left + wing.right
-        let height = state.open ? big.height : state.size.height
+        let wing = wing, drop = !state.open && live == .notice ? state.drop : nil
+        let big = state.open ? state.openSize : drop
+        let width = big?.width ?? state.size.width + wing.left + wing.right
+        let height = big?.height ?? state.size.height
+        let radius: CGFloat = state.open ? 26 : drop != nil ? 20 : 10
         // Without a real notch there is nothing to draw until something is live.
         let visible = state.open || state.hasNotch || live != .none
         VStack(spacing: 0) {
             ZStack(alignment: .top) {
                 if state.open {
                     if state.peek, let n = notices.fresh { NoticeCard(notice: n, bar: state.bar).transition(.opacity) } else { OpenNotch().id(store.s.language).transition(.opacity) }
+                } else if drop != nil, let n = notices.fresh {
+                    NoticeDrop(notice: n, notch: state.size).id(n.id + n.body).transition(.opacity)
                 } else { wings.transition(.opacity) }
             }
             .frame(width: width, height: height, alignment: .top)
-            .clipShape(NotchShape(flare: 0, radius: state.open ? 26 : 10))
-            .background { back.padding(.horizontal, state.open ? -12 : -6) }
+            .clipShape(NotchShape(flare: 0, radius: radius))
+            .background { back(big != nil, radius).padding(.horizontal, big != nil ? -12 : -6) }
             .opacity(visible ? 1 : 0)
             // The line may be longer on one side; the notch itself stays where it is.
-            .offset(x: state.open ? 0 : (wing.right - wing.left) / 2)
+            .offset(x: big != nil ? 0 : (wing.right - wing.left) / 2)
             Spacer(minLength: 0)
         }
         .frame(width: NotchController.area.width, height: NotchController.area.height, alignment: .top)
         .animation(.spring(response: 0.32, dampingFraction: 0.84), value: live)
+        .animation(.spring(response: 0.36, dampingFraction: 0.84), value: drop)
         .environment(\.colorScheme, .dark)
     }
 
     /// Black at the top, where it continues the real notch, and glass further down.
-    private var back: some View {
-        let shape = NotchShape(flare: state.open ? 12 : 6, radius: state.open ? 26 : 10)
-        let clear = state.open && store.s.glass && !solid
+    private func back(_ big: Bool, _ radius: CGFloat) -> some View {
+        let shape = NotchShape(flare: big ? 12 : 6, radius: radius)
+        let clear = big && store.s.glass && !solid
         return shape
-            .fill(LinearGradient(stops: [.init(color: .black, location: 0.2), .init(color: .black.opacity(clear ? 0.34 : 1), location: 1)], startPoint: .top, endPoint: .bottom))
+            .fill(LinearGradient(stops: [.init(color: .black, location: 0.2), .init(color: .black.opacity(clear ? (state.open ? 0.34 : 0.62) : 1), location: 1)], startPoint: .top, endPoint: .bottom))
             .background {
                 if clear {
                     if #available(macOS 26, *) { Color.clear.glassEffect(.regular.tint(.black.opacity(0.3)), in: shape) } else { shape.fill(.ultraThinMaterial) }
@@ -549,47 +573,108 @@ private struct HomeTab: View {
     @ObservedObject var music = NowPlaying.shared
     var body: some View {
         HStack(spacing: 18) {
-            Group {
-                if let i = music.art {
-                    Color.clear.overlay(Image(nsImage: i).resizable().scaledToFill())
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .overlay(alignment: .bottomTrailing) {
-                            if let app = music.icon { Image(nsImage: app).resizable().frame(width: 30, height: 30).offset(x: 7, y: 7) }
-                        }
-                } else if let i = music.icon { Image(nsImage: i).resizable() } else {
-                    RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Look.slate)
-                        .overlay(Image(systemName: "music.note").font(.system(size: 34)).foregroundStyle(Look.fog))
-                }
-            }
-            .frame(width: 104, height: 104)
-
-            VStack(alignment: .leading, spacing: 5) {
-                Text(music.track?.title ?? tr("Ничего не играет")).font(.system(size: 17, weight: .semibold)).lineLimit(1)
-                Text(music.track.map { $0.artist ?? "" } ?? tr("Включи музыку или видео")).font(.system(size: 13)).foregroundStyle(Look.fog).lineLimit(1)
-                if let d = music.track?.duration, d > 0 {
-                    TimelineView(.periodic(from: .now, by: 1)) { c in
-                        let e = music.elapsed(at: c.date)
-                        HStack(spacing: 8) {
-                            Text(Countdown.text(e))
-                            GeometryReader { g in
-                                Capsule().fill(Look.slate).overlay(alignment: .leading) { Capsule().fill(Look.pearl).frame(width: g.size.width * min(1, e / d)) }
-                            }.frame(height: 5)
-                            Text(Countdown.text(d))
-                        }
-                        .font(.system(size: 11)).monospacedDigit().foregroundStyle(Look.fog)
-                    }
-                }
-                HStack(spacing: 8) {
-                    Button { Run.act(.sys(.previous)) } label: { Image(systemName: "backward.fill") }.accessibilityLabel(tr("Предыдущий трек"))
-                    Button { Run.act(.sys(.playPause)) } label: { Image(systemName: music.track?.playing == true ? "pause.fill" : "play.fill") }.accessibilityLabel(tr("Играть или пауза"))
-                    Button { Run.act(.sys(.next)) } label: { Image(systemName: "forward.fill") }.accessibilityLabel(tr("Следующий трек"))
-                }
-                .buttonStyle(SquareButton(size: 34)).padding(.top, 2)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
+            if music.players.count > 1 {
+                ScrollView(showsIndicators: false) { VStack(spacing: 8) { ForEach(music.players, id: \.key) { PlayerRow(track: $0) } } }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(maxHeight: CGFloat(min(3, music.players.count)) * (PlayerRow.height + 8) - 8)
+                    .frame(maxWidth: .infinity)
+            } else { single }
             TodayColumn()
         }
+    }
+
+    @ViewBuilder private var single: some View {
+        PlayerCover(track: music.track, size: 104)
+        VStack(alignment: .leading, spacing: 5) {
+            Text(music.track?.title ?? tr("Ничего не играет")).font(.system(size: 17, weight: .semibold)).lineLimit(1)
+            Text(music.track.map { $0.artist ?? "" } ?? tr("Включи музыку или видео")).font(.system(size: 13)).foregroundStyle(Look.fog).lineLimit(1)
+            if let t = music.track, let d = t.duration, d > 0 {
+                TimelineView(.periodic(from: .now, by: 1)) { c in
+                    HStack(spacing: 8) {
+                        Text(Countdown.text(t.elapsed(at: c.date)))
+                        Progress(part: t.elapsed(at: c.date) / d).frame(height: 5)
+                        Text(Countdown.text(d))
+                    }
+                    .font(.system(size: 11)).monospacedDigit().foregroundStyle(Look.fog)
+                }
+            }
+            PlayerButtons(track: music.track, size: 34).padding(.top, 2)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct Progress: View {
+    var part: Double
+    var body: some View {
+        GeometryReader { g in
+            Capsule().fill(Look.slate).overlay(alignment: .leading) { Capsule().fill(Look.pearl).frame(width: g.size.width * min(1, max(0, part))) }
+        }
+    }
+}
+
+/// The cover with the program's icon in its corner.
+private struct PlayerCover: View {
+    @ObservedObject var music = NowPlaying.shared
+    var track: Track?
+    var size: CGFloat
+    var body: some View {
+        Group {
+            if let t = track, let i = music.art(t) {
+                Color.clear.overlay(Image(nsImage: i).resizable().scaledToFill())
+                    .clipShape(RoundedRectangle(cornerRadius: size * 0.155, style: .continuous))
+                    .overlay(alignment: .bottomTrailing) {
+                        if let app = music.icon(t) { Image(nsImage: app).resizable().frame(width: size < 60 ? 20 : 30, height: size < 60 ? 20 : 30).offset(x: size < 60 ? 5 : 7, y: size < 60 ? 3 : 7) }
+                    }
+            } else if let t = track, let i = music.icon(t) { Image(nsImage: i).resizable() } else {
+                RoundedRectangle(cornerRadius: size * 0.19, style: .continuous).fill(Look.slate)
+                    .overlay(Image(systemName: "music.note").font(.system(size: size / 3)).foregroundStyle(Look.fog))
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+private struct PlayerButtons: View {
+    var track: Track?
+    var size: CGFloat
+    var body: some View {
+        HStack(spacing: size > 30 ? 8 : 5) {
+            if let t = track, !NowPlaying.shared.obeys(t) {
+                Button { NowPlaying.shared.show(t) } label: { Image(systemName: "arrow.up.forward.app") }
+                    .help(tr("macOS даёт управлять этой программой, только когда она играла последней. Кнопка откроет её.")).accessibilityLabel(tr("Открыть программу"))
+            } else {
+                button("backward.fill", .previous, track?.previous).accessibilityLabel(tr("Предыдущий трек"))
+                button(track?.playing == true ? "pause.fill" : "play.fill", .toggle, true).accessibilityLabel(tr("Играть или пауза"))
+                button("forward.fill", .next, track?.next).accessibilityLabel(tr("Следующий трек"))
+            }
+        }
+        .buttonStyle(SquareButton(size: size))
+    }
+    private func button(_ icon: String, _ o: Order, _ can: Bool?) -> some View {
+        Button { if let track { NowPlaying.shared.order(o, track) } else { Run.act(.sys(o.key)) } } label: { Image(systemName: icon).opacity(can == false ? 0.3 : 1) }.disabled(can == false)
+    }
+}
+
+/// One of several programs that play something.
+private struct PlayerRow: View {
+    static let height: CGFloat = 44
+    var track: Track
+    var body: some View {
+        HStack(spacing: 14) {
+            Button { NowPlaying.shared.show(track) } label: { PlayerCover(track: track, size: 40) }.buttonStyle(.plain).help(tr("Открыть программу")).accessibilityLabel(tr("Открыть программу"))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(track.title ?? "").font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                if let a = track.artist, !a.isEmpty { Text(a).font(.system(size: 11)).foregroundStyle(Look.fog).lineLimit(1) }
+                if let d = track.duration, d > 0 {
+                    TimelineView(.periodic(from: .now, by: track.playing ? 1 : 3600)) { c in Progress(part: track.elapsed(at: c.date) / d) }.frame(height: 3).padding(.top, 2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            PlayerButtons(track: track, size: 30)
+        }
+        .frame(height: Self.height)
+        .accessibilityElement(children: .contain).accessibilityLabel(track.title ?? "")
     }
 }
 

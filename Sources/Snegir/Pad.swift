@@ -77,8 +77,8 @@ enum Levels {
         guard idle else { return }
         queue.async {
             let newest = waiting.withLock { w -> [Slider: Float] in defer { w = [:] }; return w }
-            for (s, v) in newest {
-                if s == .volume { Audio.volume = v } else { Screen.brightness = v }
+            Journal.time("level.set") {
+                for (s, v) in newest { if s == .volume { Audio.volume = v } else { Screen.brightness = v } }
             }
         }
     }
@@ -94,7 +94,7 @@ enum Levels {
 
     static func read(_ done: @escaping ([Slider: Float]) -> Void) {
         queue.async {
-            let l: [Slider: Float] = [.volume: Audio.volume ?? 0, .brightness: Screen.brightness ?? 0]
+            let l: [Slider: Float] = Journal.time("level.read") { [.volume: Audio.volume ?? 0, .brightness: Screen.brightness ?? 0] }
             DispatchQueue.main.async { done(l) }
         }
     }
@@ -372,7 +372,7 @@ final class PadEngine {
         guard act != .none else { return }
         state.message = (act.icon, act.title)
         Haptic.tick(.end)
-        Run.act(act)
+        Journal.time("pad.action") { Run.act(act) }
         readLevels()
     }
 }
@@ -437,6 +437,7 @@ final class InputTap {
     private static let looking: CGEventTapCallBack = { _, type, event, me in
         let me = Unmanaged<InputTap>.fromOpaque(me!).takeUnretainedValue()
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if type == .tapDisabledByTimeout { Journal.note("input", "macOS switched the listener off for being slow, on again") }
             for t in [me.keys, me.mouse].compactMap({ $0 }) where !CGEvent.tapIsEnabled(tap: t) { CGEvent.tapEnable(tap: t, enable: true) }
         } else if event.getIntegerValueField(.eventSourceUserData) != ownEventTag {
             Health.saw(event)
@@ -448,7 +449,7 @@ final class InputTap {
     private static let holding: CGEventTapCallBack = { _, type, event, me in
         let me = Unmanaged<InputTap>.fromOpaque(me!).takeUnretainedValue()
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if type == .tapDisabledByTimeout { me.letGo(cancel: true) }
+            if type == .tapDisabledByTimeout { me.letGo(cancel: true); Journal.note("input", "macOS switched the trackpad key off for being slow") }
             if let t = me.hold, gate.withLock({ $0.armed }), !CGEvent.tapIsEnabled(tap: t) { CGEvent.tapEnable(tap: t, enable: true) }
             return Unmanaged.passUnretained(event)
         }
@@ -461,6 +462,7 @@ final class InputTap {
         let me = Unmanaged<InputTap>.fromOpaque(me!).takeUnretainedValue()
         if type == .tapDisabledByTimeout {
             if let t = me.media { CGEvent.tapEnable(tap: t, enable: true) }
+            Journal.note("input", "macOS switched the volume keys off for being slow, on again")
         } else if event.getIntegerValueField(.eventSourceUserData) != ownEventTag, me.levelKeys.take(event) {
             return nil
         }

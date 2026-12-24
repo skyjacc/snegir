@@ -4,6 +4,7 @@
 #include "CSystem.h"
 #include <dlfcn.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <mach/mach.h>
 
 typedef void *Device;
 typedef int (*FrameCallback)(Device, SNTouch *, int, double, int);
@@ -121,4 +122,37 @@ bool SNSetBrightness(float value) {
 bool SNDockNotify(CFStringRef name) {
     int (*send)(CFStringRef, int) = dlsym(RTLD_DEFAULT, "CoreDockSendNotification");
     return send && send(name, 0) == 0;
+}
+
+// Nothing in here may allocate or lock: the thread that stands still could be holding that very lock.
+int SNStack(uint32_t thread, uintptr_t low, uintptr_t high, uintptr_t *out, int most) {
+    if (thread_suspend(thread) != KERN_SUCCESS) return 0;
+    int n = 0;
+    uintptr_t fp = 0;
+#if defined(__arm64__)
+    const uintptr_t plain = 0x00007FFFFFFFFFFF; // without the signature in the upper bits
+    arm_thread_state64_t s;
+    mach_msg_type_number_t size = ARM_THREAD_STATE64_COUNT;
+    if (thread_get_state(thread, ARM_THREAD_STATE64, (thread_state_t)&s, &size) == KERN_SUCCESS) {
+        if (n < most) out[n++] = (uintptr_t)arm_thread_state64_get_pc(s) & plain;
+        fp = (uintptr_t)arm_thread_state64_get_fp(s);
+    }
+#elif defined(__x86_64__)
+    const uintptr_t plain = ~(uintptr_t)0;
+    x86_thread_state64_t s;
+    mach_msg_type_number_t size = x86_THREAD_STATE64_COUNT;
+    if (thread_get_state(thread, x86_THREAD_STATE64, (thread_state_t)&s, &size) == KERN_SUCCESS) {
+        if (n < most) out[n++] = (uintptr_t)s.__rip;
+        fp = (uintptr_t)s.__rbp;
+    }
+#endif
+    while (n < most && fp >= low && fp + 16 <= high && fp % 8 == 0) {
+        uintptr_t next = ((uintptr_t *)fp)[0], back = ((uintptr_t *)fp)[1] & plain;
+        if (!back) break;
+        out[n++] = back;
+        if (next <= fp) break;
+        fp = next;
+    }
+    thread_resume(thread);
+    return n;
 }

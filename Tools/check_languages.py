@@ -48,7 +48,9 @@ def literals(s):
 used = {}
 for f in glob.glob("Sources/Snegir/*.swift"):
     if not f.endswith(("SelfTest.swift", "Promo.swift")):
-        for k in literals(open(f, encoding="utf-8").read()):
+        # Lines that end in "// not shown" hold words to look for, not texts of our own.
+        code = re.sub(r".*// not shown$", "", open(f, encoding="utf-8").read(), flags=re.M)
+        for k in literals(code):
             if CYRILLIC.search(k): used[k] = os.path.basename(f)
 used.update({k: "values" for k in ("%@ мс", "macOS %@, ядер: %@")})
 

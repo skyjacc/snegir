@@ -272,7 +272,7 @@ final class WindowDrag {
         if SideBar.underMouse { return }
         start = p
         if grab {
-            guard let w = AXWindow.at(p), let f = w.frame, !w.isFullScreen else { return }
+            guard let w = Journal.time("window.find", { AXWindow.at(p) }), let f = w.frame, !w.isFullScreen else { return }
             window = w; startFrame = f; looked = true; moving = true
             mode = right ? .resize(left: p.x < f.midX, top: p.y < f.midY) : .move
         } else if !right, Store.shared.s.dragSnap {
@@ -288,9 +288,9 @@ final class WindowDrag {
         case .watch:
             guard hypot(dx, dy) > 8, now - lastCheck > 0.03 else { return }
             lastCheck = now
-            watch(from: start, to: p)
+            Journal.time("window.drag") { watch(from: start, to: p) }
         case .move:
-            window?.move(to: CGPoint(x: startFrame.minX + dx, y: startFrame.minY + dy))
+            Journal.time("window.drag") { window?.move(to: CGPoint(x: startFrame.minX + dx, y: startFrame.minY + dy)) }
             if Store.shared.s.dragSnap { showTarget(p) }
         case .resize(let left, let top):
             var r = startFrame
@@ -309,7 +309,7 @@ final class WindowDrag {
             let before = startFrame
             // Let the program finish its own drag first.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-                WindowMover.apply(target.snap, to: window, on: target.screen, before: before)
+                Journal.time("window.snap") { WindowMover.apply(target.snap, to: window, on: target.screen, before: before) }
             }
         }
         end()
@@ -319,7 +319,7 @@ final class WindowDrag {
         guard case .watch = mode, start == origin else { return }
         if !looked {
             looked = true
-            window = AXWindow.at(p)
+            window = Journal.time("window.find") { AXWindow.at(p) }
             startFrame = window?.frame ?? .zero
         }
         guard let window, startFrame != .zero else { return }

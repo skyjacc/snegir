@@ -41,8 +41,10 @@ Please keep in mind:
 | `Windows.swift` | Snapping and dragging |
 | `Clipboard.swift` | History and transforms |
 | `Reading.swift` | Words in copied pictures |
+| `Journal.swift` | The developer's journal: load, times of functions, and the place of every freeze |
 | `Model.swift`, `Actions.swift` | Settings and what actions do |
-| `SettingsView.swift` | Settings window and the permission |
+| `SettingsView.swift` | Settings window |
+| `Permissions.swift` | What macOS has to allow, asking for it and repairing it |
 | `Language.swift`, `Languages/` | Translations |
 | `SelfTest.swift` | Tests, screenshots, benchmarks |
 

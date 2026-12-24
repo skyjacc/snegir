@@ -277,6 +277,7 @@ struct Settings: Codable {
     var glass = true
     var language = "auto"
     var levelKeys = true
+    var journal = false                 // for whoever works on Snegir
 
     var trigger: Trigger = .rightCommand
     var showPad = true
@@ -287,6 +288,7 @@ struct Settings: Codable {
     var notchHover = true
     var notchLive = true
     var notices = true
+    var noticeText = true               // the notch comes down by itself to show the text
     var calendar = true
     var notes = ""
     var shelf: [String] = []
