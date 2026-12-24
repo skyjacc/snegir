@@ -1,0 +1,15 @@
+name: Release
+# git tag v1.0.0 && git push --tags
+on:
+  push: { tags: ["v*"] }
+permissions: { contents: write }
+jobs:
+  release:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - run: SNEGIR_VERSION="${GITHUB_REF_NAME#v}" ./build.sh
+      - run: ./dmg.sh
+      # A release that was made by hand keeps its own file.
+      - run: gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" Snegir.dmg --generate-notes --draft
+        env: { GH_TOKEN: "${{ github.token }}" }

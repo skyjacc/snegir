@@ -1,0 +1,24 @@
+name: Something is broken
+description: It does not work, it lags or it looks wrong
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: English or Russian, both are fine. A short screen recording helps a lot.
+    validations: { required: true }
+  - type: textarea
+    id: steps
+    attributes: { label: "How can we see it too?" }
+    validations: { required: true }
+  - type: textarea
+    id: report
+    attributes:
+      label: Report
+      description: Settings, Diagnostics, Copy Report. It holds speed figures and your macOS version, nothing personal.
+      render: text
+    validations: { required: true }
+  - type: input
+    id: mac
+    attributes: { label: Your Mac, placeholder: "MacBook Air M4" }

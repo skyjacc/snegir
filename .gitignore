@@ -1,0 +1,4 @@
+.build/
+Snegir.app/
+*.dmg
+.DS_Store

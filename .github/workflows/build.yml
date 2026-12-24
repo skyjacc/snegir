@@ -1,0 +1,16 @@
+name: Build
+on:
+  push: { branches: [main] }
+  pull_request:
+permissions: { contents: read }
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 Tools/check_languages.py
+      - run: ./build.sh
+      - run: codesign --verify --deep --strict Snegir.app
+      # The runner has no trackpad, notch or sound, so this one only informs.
+      - run: Snegir.app/Contents/MacOS/Snegir --selftest
+        continue-on-error: true

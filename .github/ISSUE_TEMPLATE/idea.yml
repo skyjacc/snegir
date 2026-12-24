@@ -1,0 +1,11 @@
+name: Idea
+description: Something Snegir should do
+labels: [idea]
+body:
+  - type: textarea
+    id: what
+    attributes: { label: "What would you like to do?" }
+    validations: { required: true }
+  - type: textarea
+    id: now
+    attributes: { label: "How do you manage without it now?" }
