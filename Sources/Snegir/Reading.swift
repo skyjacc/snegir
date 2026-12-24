@@ -7,16 +7,20 @@ import Vision
 /// Finds the words in a picture. macOS does it on this Mac, nothing is sent anywhere.
 /// It takes about 80 MB, so it runs as a short process of its own: `Snegir --read file.png`.
 enum Reading {
-    static func read(_ file: String) -> String {
-        guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: file) as CFURL, nil), let image = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return "" }
+    /// The first time after an update macOS prepares itself, on a busy Mac for more than a minute.
+    static let limit: UInt32 = 240
+
+    /// Nil when it did not work out, which is not the same as a picture without words.
+    static func read(_ file: String) -> String? {
+        guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: file) as CFURL, nil), let image = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
         let r = VNRecognizeTextRequest()
         r.recognitionLevel = .accurate
         r.usesLanguageCorrection = true
         r.automaticallyDetectsLanguage = true
         let can = (try? r.supportedRecognitionLanguages()) ?? []
         r.recognitionLanguages = ["ru-RU", "en-US"].filter(can.contains)
-        try? VNImageRequestHandler(cgImage: image).perform([r])
-        return clean((r.results ?? []).compactMap { $0.topCandidates(1).first?.string })
+        guard (try? VNImageRequestHandler(cgImage: image).perform([r])) != nil, let found = r.results else { return nil }
+        return clean(found.compactMap { $0.topCandidates(1).first?.string })
     }
 
     /// Card numbers are left out here as well.
@@ -25,21 +29,17 @@ enum Reading {
     }
 
     /// Waits for the other process; call it away from the main thread.
-    static func words(in file: URL) -> String {
-        guard let me = Bundle.main.executableURL else { return "" }
+    static func words(in file: URL) -> String? {
+        guard let me = Bundle.main.executableURL else { return nil }
         let p = Process(), pipe = Pipe()
         p.executableURL = me
         p.arguments = ["--read", file.path]
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
         p.qualityOfService = .utility
-        guard (try? p.run()) != nil else { return "" }
-        // The very first time macOS prepares itself for a good ten seconds.
-        let limit = DispatchWorkItem { if p.isRunning { p.terminate() } }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 60, execute: limit)
+        guard (try? p.run()) != nil else { return nil } // it ends by itself at the limit
         let d = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
-        limit.cancel()
-        return p.terminationStatus == 0 ? String(decoding: d, as: UTF8.self) : ""
+        return p.terminationStatus == 0 ? String(decoding: d, as: UTF8.self) : nil
     }
 }

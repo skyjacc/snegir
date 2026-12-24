@@ -116,8 +116,8 @@ enum SelfTest {
         try? page.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:))?.representation(using: .png, properties: [:])?.write(to: sheet)
         let found = Reading.words(in: sheet)
         try? FileManager.default.removeItem(at: sheet)
-        check(found.contains("рябину") && found.contains("Thursday"), "text in a picture is read: \(found)")
-        check(Reading.words(in: URL(fileURLWithPath: "/nowhere.png")).isEmpty, "a missing picture is no trouble")
+        check(found?.contains("рябину") == true && found?.contains("Thursday") == true, "text in a picture is read: \(found ?? "failed")")
+        check(Reading.words(in: URL(fileURLWithPath: "/nowhere.png")) == nil, "a failure is not taken for a picture without words")
 
         // Permission after an update
         check(Access.outdated(trusted: false, build: "b", last: "a") && !Access.outdated(trusted: true, build: "b", last: "a"), "an old permission is noticed")

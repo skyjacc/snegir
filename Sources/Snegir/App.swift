@@ -187,8 +187,9 @@ enum Main {
     static func main() {
         if CommandLine.arguments.contains("--selftest") { exit(SelfTest.run() ? 0 : 1) }
         if let i = CommandLine.arguments.firstIndex(of: "--read"), CommandLine.arguments.count > i + 1 {
-            alarm(60) // ends by itself even when Snegir has quit meanwhile
-            FileHandle.standardOutput.write(Data(Reading.read(CommandLine.arguments[i + 1]).utf8))
+            alarm(Reading.limit) // ends by itself even when Snegir has quit meanwhile
+            guard let words = Reading.read(CommandLine.arguments[i + 1]) else { exit(1) }
+            FileHandle.standardOutput.write(Data(words.utf8))
             return
         }
         let app = NSApplication.shared

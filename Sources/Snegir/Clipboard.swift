@@ -148,11 +148,12 @@ final class ClipStore: ObservableObject {
     }
 
     private var reading = false
+    private var unread: Set<UUID> = [] // did not work out, tried again after the next start
     private let quiet = DispatchQueue(label: "app.snegir.reading", qos: .utility)
 
     /// Reads the text in pictures one after another, the newest first.
     func readPictures() {
-        guard !reading, timer != nil, Store.shared.s.readImages, let c = items.first(where: { $0.kind == .image && $0.words == nil }), let n = c.image else { return }
+        guard !reading, timer != nil, Store.shared.s.readImages, let c = items.first(where: { $0.kind == .image && $0.words == nil && !unread.contains($0.id) }), let n = c.image else { return }
         reading = true
         let file = folder.appendingPathComponent(n)
         quiet.async { [weak self] in
@@ -160,7 +161,7 @@ final class ClipStore: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.reading = false
-                if let i = self.items.firstIndex(where: { $0.id == c.id }) { self.items[i].words = words; self.save() }
+                if words == nil { self.unread.insert(c.id) } else if let i = self.items.firstIndex(where: { $0.id == c.id }) { self.items[i].words = words; self.save() }
                 self.readPictures()
             }
         }
