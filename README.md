@@ -31,12 +31,12 @@ Somebody wants a monthly payment for a rectangle that opens under your notch. So
 **Volume and brightness keys** show a slim bar at the side of the screen. Point at it and drag to set an exact percent.
 
 <p align="center">
-  <img src="docs/notch.png" width="490" alt="The open notch with music and the date">
-  <img src="docs/notice.png" width="350" alt="A notification card in the notch">
+  <img src="docs/notch.png" width="57%" alt="The open notch with music and the date">
+  <img src="docs/notice.png" width="41%" alt="A notification card in the notch">
 </p>
 <p align="center">
-  <img src="docs/clips.png" width="490" alt="Clipboard history">
-  <img src="docs/pad.png" width="350" alt="A circle drawn on the trackpad remote">
+  <img src="docs/clips.png" width="57%" alt="Clipboard history">
+  <img src="docs/pad.png" width="41%" alt="A circle drawn on the trackpad remote">
 </p>
 
 ## Install

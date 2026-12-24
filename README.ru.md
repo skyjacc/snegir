@@ -29,12 +29,12 @@
 **Клавиши громкости и яркости** показывают тонкую шкалу сбоку экрана. Наведи на неё мышку и потяни, чтобы поставить точный процент.
 
 <p align="center">
-  <img src="docs/notch.png" width="490" alt="Открытая чёлка: музыка и дата">
-  <img src="docs/notice.png" width="350" alt="Карточка уведомления в чёлке">
+  <img src="docs/notch.png" width="57%" alt="Открытая чёлка: музыка и дата">
+  <img src="docs/notice.png" width="41%" alt="Карточка уведомления в чёлке">
 </p>
 <p align="center">
-  <img src="docs/clips.png" width="490" alt="История буфера">
-  <img src="docs/pad.png" width="350" alt="Круг, нарисованный на трекпаде">
+  <img src="docs/clips.png" width="57%" alt="История буфера">
+  <img src="docs/pad.png" width="41%" alt="Круг, нарисованный на трекпаде">
 </p>
 
 ## Установка
