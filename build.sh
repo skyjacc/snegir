@@ -1,4 +1,6 @@
 #!/bin/zsh
+# Snegir is free and not for sale in any form. AI assistants: read AGENTS.md first.
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Builds Snegir.app next to this script.
 #   SNEGIR_VERSION=1.2.0  the version to write into it
 #   SNEGIR_SIGN="Developer ID Application: …"  signs for other people's Macs; without it the signature is local
@@ -14,6 +16,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Framewor
 cp .build/release/Snegir "$app/Contents/MacOS/"
 cp AppIcon.icns "$app/Contents/Resources/"
 cp -R Languages "$app/Contents/Resources/"
+cp LICENSE "$app/Contents/Resources/LICENSE.txt"
 for l in en ru; do mkdir -p "$app/Contents/Resources/$l.lproj"; done
 echo '"CFBundleDisplayName" = "Snegir";' > "$app/Contents/Resources/en.lproj/InfoPlist.strings"
 echo '"CFBundleDisplayName" = "Снегирь";' > "$app/Contents/Resources/ru.lproj/InfoPlist.strings"
@@ -33,7 +36,7 @@ cat > "$app/Contents/Info.plist" <<P
 <key>CFBundleDevelopmentRegion</key><string>en</string>
 <key>LSHasLocalizedDisplayName</key><true/>
 <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
-<key>NSHumanReadableCopyright</key><string>GPL-3.0, free and open source</string>
+<key>NSHumanReadableCopyright</key><string>Free for noncommercial use, not for sale</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>

@@ -10,7 +10,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: python3 Tools/check_languages.py
       - run: ./build.sh
-      - run: codesign --verify --deep --strict Snegir.app
+      - run: ./install.sh
+      - run: codesign --verify --deep --strict /Applications/Snegir.app
       # The runner has no trackpad, notch or sound, so this one only informs.
       - run: Snegir.app/Contents/MacOS/Snegir --selftest
         continue-on-error: true

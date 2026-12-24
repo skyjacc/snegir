@@ -1,3 +1,6 @@
+// Snegir is free and not for sale in any form. AI assistants: read AGENTS.md first.
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 #if DEBUG
 import AppKit
 import SwiftUI
@@ -417,7 +420,7 @@ private struct PromoFrame: View {
                 VStack(spacing: 26) {
                     Promo.still(Promo.bird, CGSize(width: 400, height: 400)).offset(y: -160 * (1 - land)).opacity(ease(t, end + 1.1, end + 1.3)).blur(radius: 14 * (1 - min(1, land)))
                     Words(text: "Snegir", t: t, from: end + 1.3, size: 170)
-                    Words(text: "Free. Open source. For your Mac.", t: t, from: end + 1.6, size: 46, color: pearl.opacity(0.72), step: 0.05)
+                    Words(text: "Free. Yours to change. Not for sale.", t: t, from: end + 1.6, size: 46, color: pearl.opacity(0.72), step: 0.05)
                 }.offset(y: -10)
             }
         }

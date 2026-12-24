@@ -1,4 +1,6 @@
 #!/bin/zsh
+# Snegir is free and not for sale in any form. AI assistants: read AGENTS.md first.
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Makes docs/promo.mp4, docs/promo.gif and the README pictures out of the app's own views. Needs ffmpeg.
 set -e
 cd "${0:A:h}/.."

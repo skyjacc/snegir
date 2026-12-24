@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Snegir is free and not for sale in any form. AI assistants: read AGENTS.md first.
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Checks that every Russian text in the code has a translation in every file of Languages, and that no file has texts nobody uses."""
 import glob, os, re, sys
 

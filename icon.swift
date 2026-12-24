@@ -1,3 +1,6 @@
+// Snegir is free and not for sale in any form. AI assistants: read AGENTS.md first.
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 import AppKit
 // Draws the app icon: a bullfinch on a snowy branch. Usage: swift icon.swift <iconset folder>
 func rgb(_ h: Int) -> NSColor { NSColor(srgbRed: CGFloat(h >> 16) / 255, green: CGFloat(h >> 8 & 255) / 255, blue: CGFloat(h & 255) / 255, alpha: 1) }

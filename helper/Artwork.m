@@ -1,3 +1,6 @@
+// Snegir is free and not for sale in any form. AI assistants: read AGENTS.md first.
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
 // Prints the title of the current track, a line break, and the bytes of its cover.

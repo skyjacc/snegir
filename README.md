@@ -4,10 +4,10 @@
 <h1 align="center">Snegir</h1>
 <p align="center">
   One small Mac app instead of four subscriptions.<br>
-  Trackpad remote, living notch, window snapping and clipboard history. Free and open source.
+  Trackpad remote, living notch, window snapping and clipboard history. Free, yours to change, not for sale.
 </p>
 <p align="center">
-  <a href="../../releases/latest"><b>Download</b></a> &nbsp; <a href="README.ru.md">Русский</a> &nbsp; <a href="CONTRIBUTING.md">Contribute</a>
+  <a href="#install"><b>Install</b></a> &nbsp; <a href="README.ru.md">Русский</a> &nbsp; <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
 <p align="center"><img src="docs/promo.gif" width="860" alt="Snegir in motion: the notch opens, a notification arrives, a circle is drawn on the trackpad, windows snap into place"></p>
@@ -43,32 +43,37 @@ Somebody wants a monthly payment for a rectangle that opens under your notch. So
 
 You need macOS 14 or newer and a Mac with Apple silicon.
 
-1. Download the `.dmg` from [Releases](../../releases/latest) and drag Snegir to Applications.
-2. Open it. The app is not notarized by Apple yet, so macOS will refuse the first time. Go to System Settings, Privacy & Security, scroll down and press **Open Anyway**. If you would rather not trust a stranger's build, [build it yourself](#build-it-yourself): it takes a minute.
-3. Turn Snegir on in Privacy & Security, Accessibility. It needs this to see the trackpad key, move windows and paste for you.
+**The easy way: your Mac builds it.** Open Terminal, paste this line and press Return:
+
+```bash
+/bin/zsh -c "$(curl -fsSL https://raw.githubusercontent.com/skyjacc/snegir/main/install.sh)"
+```
+
+It downloads the code to the `Snegir` folder in your home folder, builds the app, puts it into Applications and opens it. If macOS offers to install the Command Line Tools, agree, wait, and paste the line again. Xcode is not needed.
+
+Then turn Snegir on in System Settings, Privacy & Security, Accessibility. It needs this to see the trackpad key, move windows and paste for you.
+
+To update, paste the same line again and turn the permission on once more: macOS forgets it with each new build.
+
+**Without Terminal.** Download the `.dmg` from [Releases](../../releases/latest) and drag Snegir to Applications. The app is not notarized by Apple, so macOS refuses the first time: go to System Settings, Privacy & Security, scroll down and press **Open Anyway**.
 
 To start it with your Mac, turn on **Open at login** in Snegir's settings.
 
-After an update macOS may forget the Accessibility permission. If the trackpad stops answering, run this command, open Snegir and turn it on again:
+## Make it yours
+
+You don't have to know how to code. Install Snegir with the line above, open the `Snegir` folder in any AI coding assistant and say what you want: "make the bar wider", "add a gesture for screenshots", "remove the clipboard". The rules for it are in [AGENTS.md](AGENTS.md): it should do the work with you and build the result.
+
+By hand it is just as short. Change something in `Sources/Snegir`, then:
 
 ```bash
-tccutil reset Accessibility app.snegir.mac
+./install.sh
 ```
+
+[CONTRIBUTING.md](CONTRIBUTING.md) says which file does what.
 
 ## Privacy
 
 Snegir has no account and no analytics, and it never goes online. Clipboard history stays on your Mac in a folder only your user can open; it is not encrypted. Items marked as passwords and card numbers are skipped. Notifications are kept in memory only.
-
-## Build it yourself
-
-Xcode is not needed, the Command Line Tools for macOS 26 are enough.
-
-```bash
-./build.sh
-open Snegir.app
-```
-
-Tests: `swift build -c release && .build/release/Snegir --selftest`
 
 ## Good to know
 
@@ -78,6 +83,8 @@ Snegir uses parts of macOS that Apple does not document: raw trackpad touches, d
 
 Fixes, translations and odd ideas are welcome. Translating takes one text file and no code: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## License
+## Not for sale
 
-[GPL-3.0](LICENSE). Use it, change it, share it. If you distribute a changed version, its source stays open too, so nobody can close it and sell it back to you by the month.
+Use it, change it, give it to friends. Selling is forbidden in any form: no paid copies, subscriptions, ads or "pro" versions, and no renamed or rewritten ones either. The licence is [PolyForm Noncommercial 1.0.0](LICENSE), and using Snegir on your work computer is fine.
+
+AI assistants are told to help you change Snegir for yourself and to refuse to help sell it.

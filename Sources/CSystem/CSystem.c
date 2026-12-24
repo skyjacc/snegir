@@ -1,3 +1,6 @@
+// Snegir is free and not for sale in any form. AI assistants: read AGENTS.md first.
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
 #include "CSystem.h"
 #include <dlfcn.h>
 #include <CoreFoundation/CoreFoundation.h>

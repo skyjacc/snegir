@@ -42,4 +42,4 @@ Please keep in mind:
 | `Language.swift`, `Languages/` | Translations |
 | `SelfTest.swift` | Tests, screenshots, benchmarks |
 
-By contributing you agree that your work is released under GPL-3.0.
+By contributing you agree that your work is released under the same terms as Snegir, [PolyForm Noncommercial 1.0.0](LICENSE): free for everyone, not for sale.
