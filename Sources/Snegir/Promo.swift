@@ -10,7 +10,7 @@ import SwiftUI
 /// Tools/promo.sh joins the frames.
 @MainActor enum Promo {
     static let size = CGSize(width: 1920, height: 1080)
-    static let length = 23.4
+    static let length = 25.35
 
     static func run(_ a: [String]) {
         let folder = URL(fileURLWithPath: a.first ?? "promo")
@@ -29,11 +29,12 @@ import SwiftUI
 
     // MARK: Sample content
 
-    static let note = Notice(id: "promo", app: "Mum", title: "Mum", body: "Are you coming tomorrow? We start around seven. Bring something sweet and don't forget your charger.", date: Calendar.current.date(bySettingHour: 19, minute: 24, second: 0, of: Date())!)
+    static let note = Notice(id: "promo", app: "Mum", title: "Mum", body: "Are you coming tomorrow? We start around seven. Bring something sweet and don't forget your charger.", date: Calendar.current.date(bySettingHour: 19, minute: 24, second: 0, of: Date())!, reply: true, read: "Mark as read")
+    static let answer = "Yes! I'll bring a cake."
     static let pad = PadState()
     static let bar = LevelView()
-    static var card: CGImage?, home: CGImage?, shelf: CGImage?, air: CGImage?, file: CGImage?, found: CGImage?, clips: [CGImage] = [], bird: CGImage?
-    static var cardSize = CGSize.zero
+    static var text: CGImage?, card: CGImage?, blank: CGImage?, written: CGImage?, both: CGImage?, home: CGImage?, shelf: CGImage?, air: CGImage?, file: CGImage?, found: CGImage?, clips: [CGImage] = [], bird: CGImage?
+    static var textSize = CGSize.zero, cardSize = CGSize.zero
 
     static func prepare() {
         Language.use("en")
@@ -46,16 +47,34 @@ import SwiftUI
         NowPlaying.shared.art = image(Cover().frame(width: 320, height: 320), 1).map { NSImage(cgImage: $0, size: CGSize(width: 320, height: 320)) }
         Notices.shared.add(note, seconds: 3600)
 
+        let area = NotchController.area
+        textSize = n.drop ?? n.size
+        text = image(NotchView(), 4)
         n.open = true
         n.peek = true
         cardSize = n.openSize
         card = image(NotchView(), 4)
+        Answer.shared.ready = true
+        Answer.shared.words = " "
+        blank = window(NotchView(), area, 2)
+        Answer.shared.words = answer
+        written = window(NotchView(), area, 2)
+        Answer.shared.reset()
         n.peek = false
         let agenda = Agenda.shared, day = Calendar.current.startOfDay(for: Date())
         agenda.allowed = true
         agenda.meetings = [Meeting(id: "1", title: "Call with the team", start: Date().addingTimeInterval(24.5 * 60), end: Date().addingTimeInterval(54.5 * 60), color: .systemOrange),
                            Meeting(id: "2", title: "Feed the birds", start: day.addingTimeInterval(33 * 3600), end: day.addingTimeInterval(34 * 3600), color: .systemTeal)]
-        home = image(NotchView(), 3)
+        // A film in the browser and a song at the same time, then the film is paused
+        let song = NowPlaying.shared.track!, art = image(Night().frame(width: 320, height: 320), 1).flatMap { NSBitmapImageRep(cgImage: $0).representation(using: .png, properties: [:]) }
+        var film = Track(app: nil, title: "How birds spend the winter", artist: "Forest Channel", duration: 900, elapsed: 520, stamp: Date().timeIntervalSince1970, playing: true, id: 2, main: true)
+        NowPlaying.shared.feed(Data("{\"able\":true}\n".utf8))
+        NowPlaying.shared.set([song, film])
+        NowPlaying.shared.feed(Data("{\"id\":2,\"title\":\"\(film.title!)\",\"art\":\"\(art?.base64EncodedString() ?? "")\"}\n".utf8))
+        both = window(NotchView(), area, 2)
+        film.playing = false
+        NowPlaying.shared.set([song, film])
+        home = window(NotchView(), area, 2)
         n.tab = .shelf
         n.dropping = true
         shelf = image(NotchView(), 3)
@@ -97,8 +116,8 @@ import SwiftUI
             if let c = image(framed, 2) { save(c, folder.appendingPathComponent(name + ".png"), .png) }
         }
         let area = NotchController.area
-        put("notch", 720, 300) { still(home, area).frame(maxHeight: .infinity, alignment: .top) }
-        put("notice", 514, 300) { still(card, area).frame(maxHeight: .infinity, alignment: .top) }
+        put("notch", 720, 300) { still(both, area).frame(maxHeight: .infinity, alignment: .top) }
+        put("notice", 514, 300) { still(written, area).frame(maxHeight: .infinity, alignment: .top) }
         pad.trail = circle(1); pad.finger = pad.trail.last; pad.levels = [.volume: 0.45, .brightness: 0.8]
         put("pad", 514, 350) { PadPicture(pad: pad).frame(width: 440, height: 275) }
         put("clips", 720, 350) { still(clips.first, CGSize(width: 760, height: 480)).scaleEffect(0.68).frame(width: 517, height: 326) }
@@ -116,9 +135,10 @@ import SwiftUI
         return r.cgImage
     }
 
-    /// For views with a text field or a scroll view, which only draw inside a window.
-    static func window<V: View>(_ v: V, _ size: CGSize, ready: () -> Void = {}) -> CGImage? {
-        let host = NSHostingView(rootView: v.frame(width: size.width, height: size.height))
+    /// For views with a text field or a scroll view, which only draw inside a window. `scale` is on top of the screen's own.
+    static func window<V: View>(_ v: V, _ points: CGSize, _ scale: CGFloat = 1, ready: () -> Void = {}) -> CGImage? {
+        let size = CGSize(width: points.width * scale, height: points.height * scale)
+        let host = NSHostingView(rootView: v.frame(width: points.width, height: points.height).scaleEffect(scale, anchor: .topLeading).frame(width: size.width, height: size.height, alignment: .topLeading))
         let w = NSWindow(contentRect: CGRect(origin: CGPoint(x: -5000, y: -5000), size: size), styleMask: .borderless, backing: .buffered, defer: false)
         w.isReleasedWhenClosed = false
         w.isOpaque = false
@@ -127,6 +147,8 @@ import SwiftUI
         w.orderFrontRegardless()
         defer { w.close() }
         RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+        w.makeFirstResponder(nil) // a field that has just got the focus shows its words selected
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         ready() // the search field starts the list anew when it gets the focus
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return nil }
@@ -211,6 +233,29 @@ private struct Cover: View {
                 p.addLine(to: CGPoint(x: r.width, y: r.height)); p.addLine(to: CGPoint(x: 0, y: r.height)); p.closeSubpath()
             }
         }
+    }
+}
+
+/// A still from a film nobody has made.
+private struct Night: View {
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: [Color(white: 0.10), Color(white: 0.34)], startPoint: .top, endPoint: .bottom)
+            Snow(t: 1, count: 40, strength: 0.9)
+            Path { p in p.move(to: CGPoint(x: 0, y: 236)); p.addQuadCurve(to: CGPoint(x: 320, y: 206), control: CGPoint(x: 170, y: 250)) }.stroke(Color(white: 0.92), lineWidth: 9)
+            ForEach(0..<3, id: \.self) { i in Image(systemName: "bird.fill").font(.system(size: 62)).foregroundStyle(Color(white: 0.95 - 0.12 * Double(i))).position(x: 72 + 88 * Double(i), y: 200 - 3 * Double(i)) }
+        }.clipped()
+    }
+}
+
+/// The mouse.
+private struct Pointer: View {
+    var body: some View {
+        let shape = Path { p in
+            p.addLines([CGPoint(x: 0, y: 0), CGPoint(x: 0, y: 17), CGPoint(x: 4, y: 13.4), CGPoint(x: 6.8, y: 19.8), CGPoint(x: 9.4, y: 18.7), CGPoint(x: 6.7, y: 12.4), CGPoint(x: 12, y: 12)])
+            p.closeSubpath()
+        }
+        shape.stroke(.white, style: StrokeStyle(lineWidth: 2.2, lineJoin: .round)).overlay(shape.fill(.black)).compositingGroup().shadow(color: .black.opacity(0.4), radius: 2, y: 1)
     }
 }
 
@@ -331,7 +376,7 @@ private struct Key: View {
 private struct PromoFrame: View {
     var t: Double
     /// Beginnings of the scenes.
-    private let notch = 3.0, pad = 9.6, windows = 13.4, clips = 15.7, end = 20.2
+    private let notch = 3.0, pad = 11.55, windows = 15.35, clips = 17.65, end = 22.15
 
     var body: some View {
         ZStack {
@@ -365,44 +410,60 @@ private struct PromoFrame: View {
     }
 
     private var notchScene: some View {
-        let line = spring(t, notch + 0.35, 0.6), card = spring(t, notch + 1.35, 0.6), home = spring(t, notch + 2.55, 0.6)
-        let zoom = mix(mix(5.4, 3.3, ease(t, notch, notch + 0.75)), 2.75, ease(t, notch + 2.3, notch + 2.75))
-        let base = NotchState.shared.size, wide = NotchState.noticeWings, area = NotchController.area
-        let small = CGSize(width: base.width + (wide.left + wide.right) * line, height: base.height)
-        let cs = Promo.cardSize, hs = NotchView.openSize
-        let w = mix(mix(small.width, cs.width, card), hs.width, home), h = mix(mix(small.height, cs.height, card), hs.height, home)
-        // The line grows more to the right than to the left, the notch stays where it is.
-        let shift = (wide.right - wide.left) / 2 * line * (1 - min(1, card))
-        let open = min(1, max(0, card))
+        // The text comes down, the card opens, the answer goes out, the notch closes and opens once more for the players.
+        let look = notch + 1.9, click = notch + 2.55, type = notch + 2.75, send = notch + 3.8, open = notch + 4.3, pause = notch + 5.3
+        let text = spring(t, notch + 0.35, 0.6), card = spring(t, look, 0.6), shut = out(t, send + 0.12, send + 0.45), home = spring(t, open, 0.6)
+        let zoom = mix(mix(5.4, 3.3, ease(t, notch, notch + 0.75)), 2.75, ease(t, open - 0.2, open + 0.3))
+        let base = NotchState.shared.size, area = NotchController.area
+        let ts = Promo.textSize, cs = Promo.cardSize, hs = NotchView.openSize
+        func grow(_ a: CGFloat, _ b: CGFloat, _ c: CGFloat, _ d: CGFloat) -> CGFloat { mix(mix(mix(mix(a, b, text), c, card), a, shut), d, home) }
+        let w = grow(base.width, ts.width, cs.width, hs.width), h = grow(base.height, ts.height, cs.height, hs.height)
+        let wide = min(1, max(0, grow(0, 0.7, 1, 1)))
         // The file comes from below, passes the shelf and lands on AirDrop.
-        let drop = notch + 4.45, way = ease(t, drop - 0.5, drop + 0.85), sent = out(t, drop + 0.95, drop + 1.6)
+        let drop = notch + 6.4, way = ease(t, drop - 0.5, drop + 0.85), sent = out(t, drop + 0.95, drop + 1.6)
         let goal = CGPoint(x: Promo.size.width / 2 + (hs.width / 2 - 18 - NotchState.airDropWidth / 2) * zoom, y: 118 * zoom)
         let spot = CGPoint(x: mix(620, goal.x, way), y: mix(1250, goal.y, way) - 90 * sin(way * .pi))
+        // The mouse, in points from the middle of the notch's upper edge.
+        let field = CGPoint(x: -90, y: cs.height - 34), arrow = CGPoint(x: 176, y: cs.height - 34), stop = CGPoint(x: 33, y: 96), off = CGPoint(x: 250, y: 330)
+        func move(_ a: CGPoint, _ b: CGPoint, _ from: Double, _ to: Double) -> CGPoint { let k = ease(t, from, to); return CGPoint(x: mix(a.x, b.x, k), y: mix(a.y, b.y, k)) }
+        let mouse = t < look + 0.2 ? move(off, CGPoint(x: 60, y: 40), look - 0.55, look) : t < type + 0.5 ? move(CGPoint(x: 60, y: 40), field, look + 0.2, click - 0.08)
+            : t < send + 0.2 ? move(field, arrow, type + 0.5, send - 0.08) : t < pause + 0.3 ? move(arrow, stop, open + 0.1, pause - 0.1) : move(stop, off, pause + 0.35, pause + 0.8)
+        func tap(_ a: Double) -> Double { ease(t, a - 0.08, a) * (1 - ease(t, a + 0.04, a + 0.16)) }
+        let press = max(tap(click), tap(send), tap(pause))
+        let letters = Promo.answer.prefix(Int(Double(Promo.answer.count) * min(1, max(0, (t - type) / 0.8))))
+        let written = (String(letters) as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 13)]).width
         let shown = ZStack(alignment: .top) {
-            NotchShape(flare: mix(6, 12, open), radius: mix(10, 26, open)).fill(.black).frame(width: w + 2 * mix(6, 12, open), height: h)
+            NotchShape(flare: mix(6, 12, wide), radius: mix(10, 26, wide)).fill(.black).frame(width: w + 2 * mix(6, 12, wide), height: h)
             ZStack(alignment: .top) {
-                HStack(spacing: 6) {
-                    Image(systemName: "bell.fill").font(.system(size: 12)).foregroundStyle(pearl).frame(width: 30)
-                    Spacer().frame(width: base.width + 6)
-                    (Text("Mum").fontWeight(.semibold) + Text("  Are you coming tomorrow?").foregroundColor(Look.fog)).font(.system(size: 12)).foregroundStyle(.white).lineLimit(1)
-                    Spacer(minLength: 0)
-                }
-                .padding(.leading, 6).frame(width: base.width + wide.left + wide.right, height: base.height)
-                .opacity(ease(t, notch + 0.5, notch + 0.75) * (1 - ease(t, notch + 1.3, notch + 1.45)))
-                Promo.still(Promo.card, area).opacity(ease(t, notch + 1.45, notch + 1.7) * (1 - ease(t, notch + 2.5, notch + 2.65)))
-                Promo.still(Promo.home, area).opacity(ease(t, notch + 2.65, notch + 2.95) * (1 - ease(t, drop, drop + 0.2)))
+                Promo.still(Promo.text, area).opacity(ease(t, notch + 0.45, notch + 0.7) * (1 - ease(t, look, look + 0.12)))
+                ZStack(alignment: .top) {
+                    Promo.still(letters.isEmpty ? Promo.card : Promo.blank, area)
+                    if !letters.isEmpty {
+                        // Everything but the letters is the same in both pictures, so the letters appear one by one.
+                        Promo.still(Promo.written, area).mask(alignment: .topLeading) { Rectangle().frame(width: area.width / 2 - 180 + written + 0.5) }
+                    }
+                    if t > click, t < send, !letters.isEmpty || Int((t - click) * 4) % 2 == 0 {
+                        Capsule().fill(pearl).frame(width: 1.5, height: 17).offset(x: -179 + written, y: field.y - 8.5)
+                    }
+                }.opacity(ease(t, look + 0.08, look + 0.3) * (1 - ease(t, send + 0.1, send + 0.24)))
+                Promo.still(t < pause ? Promo.both : Promo.home, area).opacity(ease(t, open + 0.1, open + 0.35) * (1 - ease(t, drop, drop + 0.2)))
                 Promo.still(Promo.shelf, area).opacity(ease(t, drop, drop + 0.2) * (1 - ease(t, drop + 0.36, drop + 0.48)))
                 Promo.still(Promo.air, area).opacity(ease(t, drop + 0.36, drop + 0.48))
             }
-            .frame(width: w, height: h, alignment: .top).clipShape(NotchShape(flare: 0, radius: mix(10, 26, open)))
+            .frame(width: w, height: h, alignment: .top).clipShape(NotchShape(flare: 0, radius: mix(10, 26, wide)))
+            if t > look - 0.55, t < pause + 0.8 {
+                Pointer().frame(width: 15, height: 22).scaleEffect(1 - 0.16 * press, anchor: .topLeading).offset(x: mouse.x + 7.5, y: mouse.y)
+                    .opacity(1 - ease(t, send + 0.15, send + 0.3) + ease(t, open, open + 0.15))
+            }
         }
-        .offset(x: shift)
         .frame(width: Promo.size.width / zoom, height: Promo.size.height / zoom, alignment: .top)
         // Drawn at its final size, so the letters stay sharp.
         return pass(ZStack(alignment: .top) {
             Desk()
             shown.scaleEffect(zoom, anchor: .center).frame(width: Promo.size.width, height: Promo.size.height)
-            Words(text: "The notch wakes up.", t: t, from: notch + 0.75, to: drop - 0.35, size: 104, color: Look.ink).padding(.top, 790)
+            Words(text: "Read it at a glance.", t: t, from: notch + 0.6, to: look + 0.05, size: 104, color: Look.ink).padding(.top, 790)
+            Words(text: "Answer right there.", t: t, from: look + 0.1, to: open, size: 104, color: Look.ink).padding(.top, 790)
+            Words(text: "Every player at hand.", t: t, from: open + 0.05, to: drop - 0.3, size: 104, color: Look.ink).padding(.top, 790)
             Words(text: "Drop it. AirDrop it.", t: t, from: drop + 0.1, to: pad, size: 104, color: Look.ink).padding(.top, 790)
             if t > drop - 0.5 {
                 ForEach(0..<3, id: \.self) { i in

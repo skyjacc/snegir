@@ -10,7 +10,7 @@
   <a href="#install"><b>Install</b></a> &nbsp; <a href="README.ru.md">Русский</a> &nbsp; <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
-<p align="center"><img src="docs/promo.gif" width="860" alt="Snegir in motion: the notch opens, a notification arrives, a circle is drawn on the trackpad, windows snap into place"></p>
+<p align="center"><img src="docs/promo.gif" width="860" alt="Snegir in motion: a message is read and answered in the notch, one of two players is paused, a file goes to AirDrop, a circle is drawn on the trackpad, windows snap into place"></p>
 
 ## Why
 
@@ -31,8 +31,8 @@ Somebody wants a monthly payment for a rectangle that opens under your notch. So
 **Volume and brightness keys** show a slim bar at the side of the screen. Point at it and drag to set an exact percent.
 
 <p align="center">
-  <img src="docs/notch.png" width="57%" alt="The open notch with music, the date and the next meetings">
-  <img src="docs/notice.png" width="41%" alt="A notification card in the notch">
+  <img src="docs/notch.png" width="57%" alt="The open notch with two players, the date and the next meetings">
+  <img src="docs/notice.png" width="41%" alt="A message being answered in the notch">
 </p>
 <p align="center">
   <img src="docs/clips.png" width="57%" alt="Clipboard history">
