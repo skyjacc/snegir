@@ -31,8 +31,9 @@ final class Access: ObservableObject {
     static let shared = Access()
     @Published var accessibility = AXIsProcessTrusted()
 
+    /// The first look at the permission already puts Snegir on the list in System Settings.
+    /// Asking macOS to prompt as well leaves a dialog behind that window, one more for each press.
     func ask() {
-        AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
         openPane("com.apple.preference.security?Privacy_Accessibility")
     }
 
