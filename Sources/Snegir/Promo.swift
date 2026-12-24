@@ -10,7 +10,7 @@ import SwiftUI
 /// Tools/promo.sh joins the frames.
 @MainActor enum Promo {
     static let size = CGSize(width: 1920, height: 1080)
-    static let length = 18.6
+    static let length = 23.4
 
     static func run(_ a: [String]) {
         let folder = URL(fileURLWithPath: a.first ?? "promo")
@@ -32,7 +32,7 @@ import SwiftUI
     static let note = Notice(id: "promo", app: "Mum", title: "Mum", body: "Are you coming tomorrow? We start around seven. Bring something sweet and don't forget your charger.", date: Calendar.current.date(bySettingHour: 19, minute: 24, second: 0, of: Date())!)
     static let pad = PadState()
     static let bar = LevelView()
-    static var card: CGImage?, home: CGImage?, clips: [CGImage] = [], bird: CGImage?
+    static var card: CGImage?, home: CGImage?, shelf: CGImage?, air: CGImage?, file: CGImage?, found: CGImage?, clips: [CGImage] = [], bird: CGImage?
     static var cardSize = CGSize.zero
 
     static func prepare() {
@@ -56,18 +56,31 @@ import SwiftUI
         agenda.meetings = [Meeting(id: "1", title: "Call with the team", start: Date().addingTimeInterval(24.5 * 60), end: Date().addingTimeInterval(54.5 * 60), color: .systemOrange),
                            Meeting(id: "2", title: "Feed the birds", start: day.addingTimeInterval(33 * 3600), end: day.addingTimeInterval(34 * 3600), color: .systemTeal)]
         home = image(NotchView(), 3)
+        n.tab = .shelf
+        n.dropping = true
+        shelf = image(NotchView(), 3)
+        n.overAirDrop = true
+        air = image(NotchView(), 3)
+        n.dropping = false; n.overAirDrop = false; n.tab = .home
+        file = image(Photo().frame(width: 180, height: 220), 2)
 
         let store = ClipStore.shared
         for c in [Clip(kind: .text, text: "Buy rowan berries for the birds", app: "Notes"),
-                  Clip(kind: .code, text: "func hello() {\n    print(\"Snow!\")\n}", app: "Xcode"),
                   Clip(kind: .color, text: "#F1EFEC", app: "Preview"),
+                  Clip(kind: .code, text: "func hello() {\n    print(\"Snow!\")\n}", app: "Xcode"),
                   Clip(kind: .link, text: "https://example.com/winter?id=4", app: "Safari"),
                   Clip(kind: .text, text: "The meeting moved to Thursday, 10:30", app: "Mail")] { store.add(c) }
         for i in 0..<3 {
             let st = ClipPanelState()
-            st.index = i
-            if let c = window(ClipPanelView(state: st, choose: {}), CGSize(width: 760, height: 480)) { clips.append(c) }
+            if let c = window(ClipPanelView(state: st, choose: {}), CGSize(width: 760, height: 480), ready: { st.index = i }) { clips.append(c) }
         }
+        // A picture among the copies, found by a word that is written in it
+        let name = "ticket.png"
+        if let c = image(Ticket().frame(width: 620, height: 400), 2) { save(c, Store.folder.appendingPathComponent("clips/" + name), .png) }
+        store.add(Clip(kind: .image, image: name, size: "1240 × 800", words: "Night train to Lapland\nPlatform 4, 21:35\nSeat 12A, window", app: "Preview"))
+        let search = ClipPanelState()
+        search.query = "platform"
+        found = window(ClipPanelView(state: search, choose: {}), CGSize(width: 760, height: 480))
         pad.levels = [.volume: 0.3, .brightness: 0.8]
         bar.dress()
         bird = NSImage(contentsOfFile: "AppIcon.icns").flatMap { i in
@@ -104,7 +117,7 @@ import SwiftUI
     }
 
     /// For views with a text field or a scroll view, which only draw inside a window.
-    static func window<V: View>(_ v: V, _ size: CGSize) -> CGImage? {
+    static func window<V: View>(_ v: V, _ size: CGSize, ready: () -> Void = {}) -> CGImage? {
         let host = NSHostingView(rootView: v.frame(width: size.width, height: size.height))
         let w = NSWindow(contentRect: CGRect(origin: CGPoint(x: -5000, y: -5000), size: size), styleMask: .borderless, backing: .buffered, defer: false)
         w.isReleasedWhenClosed = false
@@ -114,6 +127,8 @@ import SwiftUI
         w.orderFrontRegardless()
         defer { w.close() }
         RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+        ready() // the search field starts the list anew when it gets the focus
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return nil }
         host.cacheDisplay(in: host.bounds, to: rep)
         return rep.cgImage
@@ -158,6 +173,8 @@ private func spring(_ t: Double, _ a: Double, _ time: Double = 0.55) -> Double {
     let x = (t - a) / time
     return 1 - exp(-6.5 * x) * cos(7.5 * x)
 }
+/// When `ease` gets to `k`, from 0 to 1.
+private func rise(_ k: Double) -> Double { 0.5 - sin(asin(1 - 2 * k) / 3) }
 private func mix(_ a: Double, _ b: Double, _ k: Double) -> Double { a + (b - a) * k }
 
 // MARK: - Pieces
@@ -193,6 +210,31 @@ private struct Cover: View {
                 p.addQuadCurve(to: CGPoint(x: r.width, y: r.height * lift), control: CGPoint(x: r.width * 0.55, y: r.height * (lift - 0.3)))
                 p.addLine(to: CGPoint(x: r.width, y: r.height)); p.addLine(to: CGPoint(x: 0, y: r.height)); p.closeSubpath()
             }
+        }
+    }
+}
+
+/// A copied picture with words in it.
+private struct Ticket: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 26) {
+            Text("Night train to Lapland").font(.system(size: 46, weight: .bold))
+            Rectangle().fill(.black.opacity(0.15)).frame(height: 3)
+            Text("Platform 4, 21:35").font(.system(size: 40, weight: .semibold))
+            Text("Seat 12A, window").font(.system(size: 34)).foregroundStyle(.black.opacity(0.6))
+        }
+        .padding(44).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .foregroundStyle(Look.ink).background(Color(white: 0.96))
+    }
+}
+
+/// A file on its way to somebody.
+private struct Photo: View {
+    var body: some View {
+        VStack(spacing: 12) {
+            Cover().frame(width: 320, height: 320).scaleEffect(0.5).frame(width: 160, height: 160).clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.white, lineWidth: 5))
+            Text("winter.jpg").font(.system(size: 19, weight: .semibold)).foregroundStyle(.white).padding(.horizontal, 12).frame(height: 32).background(Capsule().fill(Look.ink))
         }
     }
 }
@@ -289,7 +331,7 @@ private struct Key: View {
 private struct PromoFrame: View {
     var t: Double
     /// Beginnings of the scenes.
-    private let notch = 3.0, pad = 7.1, windows = 10.9, clips = 13.2, end = 15.6
+    private let notch = 3.0, pad = 9.6, windows = 13.4, clips = 15.7, end = 20.2
 
     var body: some View {
         ZStack {
@@ -332,6 +374,10 @@ private struct PromoFrame: View {
         // The line grows more to the right than to the left, the notch stays where it is.
         let shift = (wide.right - wide.left) / 2 * line * (1 - min(1, card))
         let open = min(1, max(0, card))
+        // The file comes from below, passes the shelf and lands on AirDrop.
+        let drop = notch + 4.45, way = ease(t, drop - 0.5, drop + 0.85), sent = out(t, drop + 0.95, drop + 1.6)
+        let goal = CGPoint(x: Promo.size.width / 2 + (hs.width / 2 - 18 - NotchState.airDropWidth / 2) * zoom, y: 118 * zoom)
+        let spot = CGPoint(x: mix(620, goal.x, way), y: mix(1250, goal.y, way) - 90 * sin(way * .pi))
         let shown = ZStack(alignment: .top) {
             NotchShape(flare: mix(6, 12, open), radius: mix(10, 26, open)).fill(.black).frame(width: w + 2 * mix(6, 12, open), height: h)
             ZStack(alignment: .top) {
@@ -344,7 +390,9 @@ private struct PromoFrame: View {
                 .padding(.leading, 6).frame(width: base.width + wide.left + wide.right, height: base.height)
                 .opacity(ease(t, notch + 0.5, notch + 0.75) * (1 - ease(t, notch + 1.3, notch + 1.45)))
                 Promo.still(Promo.card, area).opacity(ease(t, notch + 1.45, notch + 1.7) * (1 - ease(t, notch + 2.5, notch + 2.65)))
-                Promo.still(Promo.home, area).opacity(ease(t, notch + 2.65, notch + 2.95))
+                Promo.still(Promo.home, area).opacity(ease(t, notch + 2.65, notch + 2.95) * (1 - ease(t, drop, drop + 0.2)))
+                Promo.still(Promo.shelf, area).opacity(ease(t, drop, drop + 0.2) * (1 - ease(t, drop + 0.36, drop + 0.48)))
+                Promo.still(Promo.air, area).opacity(ease(t, drop + 0.36, drop + 0.48))
             }
             .frame(width: w, height: h, alignment: .top).clipShape(NotchShape(flare: 0, radius: mix(10, 26, open)))
         }
@@ -354,7 +402,19 @@ private struct PromoFrame: View {
         return pass(ZStack(alignment: .top) {
             Desk()
             shown.scaleEffect(zoom, anchor: .center).frame(width: Promo.size.width, height: Promo.size.height)
-            Words(text: "The notch wakes up.", t: t, from: notch + 0.75, to: pad, size: 104, color: Look.ink).padding(.top, 790)
+            Words(text: "The notch wakes up.", t: t, from: notch + 0.75, to: drop - 0.35, size: 104, color: Look.ink).padding(.top, 790)
+            Words(text: "Drop it. AirDrop it.", t: t, from: drop + 0.1, to: pad, size: 104, color: Look.ink).padding(.top, 790)
+            if t > drop - 0.5 {
+                ForEach(0..<3, id: \.self) { i in
+                    let k = out(t, drop + 0.95 + Double(i) * 0.14, drop + 1.85 + Double(i) * 0.14)
+                    Circle().stroke(pearl.opacity(0.7 * (1 - k) * min(1, k * 8)), lineWidth: 5).frame(width: 120 + 520 * k, height: 120 + 520 * k).position(goal)
+                }
+                Promo.still(Promo.file, CGSize(width: 180, height: 220))
+                    .shadow(color: .black.opacity(0.35), radius: 26, y: 14)
+                    .rotationEffect(.degrees(mix(-9, 3, way)))
+                    .scaleEffect(mix(1.15, 1, way) * (1 - sent)).opacity(1 - ease(t, drop + 1.05, drop + 1.35))
+                    .position(spot)
+            }
         }.frame(width: Promo.size.width, height: Promo.size.height), notch - 0.1, pad)
     }
 
@@ -371,11 +431,19 @@ private struct PromoFrame: View {
         let come = spring(t, pad + 2.05, 0.5)
         return pass(ZStack {
             PadPicture(pad: p).frame(width: 1080, height: 675)
+                .overlay {
+                    // A ring for every knock, from the place where it was felt
+                    ForEach(0..<7, id: \.self) { i in
+                        let at = Double(i + 1) / 8, born = pad + 2.15 + 1.05 * rise(at), k = out(t, born, born + 0.55)
+                        Circle().stroke(pearl.opacity(0.75 * (1 - k) * min(1, k * 8)), lineWidth: 4).frame(width: 50 + 170 * k, height: 50 + 170 * k)
+                            .position(x: 0.95 * 1080, y: (1 - mix(0.18, 0.86, at)) * 675)
+                    }
+                }
                 .shadow(color: .white.opacity(0.10), radius: 120)
                 .rotation3DEffect(.degrees(mix(20, 9, out(t, pad, pad + 3))), axis: (x: 1, y: 0.35, z: 0), perspective: 0.45)
                 .offset(y: 120)
             Words(text: "Draw a circle.", t: t, from: pad + 0.2, to: pad + 1.95, size: 112).offset(y: -395)
-            Words(text: "Slide for volume.", t: t, from: pad + 1.95, to: windows, size: 112).offset(y: -395)
+            Words(text: "Slide. Feel every step.", t: t, from: pad + 1.95, to: windows, size: 112).offset(y: -395)
             Promo.still(Promo.level(volume), LevelView.size).scaleEffect(3.4).offset(x: 850 + 160 * (1 - come), y: 90)
         }, pad, windows)
     }
@@ -402,15 +470,16 @@ private struct PromoFrame: View {
     private var clipScene: some View {
         func tap(_ a: Double) -> Double { ease(t, clips + a, clips + a + 0.07) * (1 - ease(t, clips + a + 0.12, clips + a + 0.24)) }
         let press = max(tap(0.2), tap(0.47)), open = spring(t, clips + 0.7, 0.55), gone = ease(t, clips + 0.68, clips + 0.85)
-        let i = t < clips + 1.35 ? 0 : t < clips + 1.6 ? 1 : 2
+        let i = t < clips + 1.35 ? 0 : t < clips + 1.6 ? 1 : 2, turn = clips + 2.45
         return pass(ZStack {
             Key(press: press).scaleEffect(1.25 + 0.5 * gone).blur(radius: 30 * gone).opacity(1 - gone).offset(y: -20)
             if open > 0 {
-                Promo.still(Promo.clips.indices.contains(i) ? Promo.clips[i] : nil, CGSize(width: 1216, height: 768))
+                Promo.still(t > turn ? Promo.found : Promo.clips.indices.contains(i) ? Promo.clips[i] : nil, CGSize(width: 1216, height: 768))
                     .shadow(color: .white.opacity(0.12), radius: 110)
                     .scaleEffect(mix(0.7, 1, open)).opacity(ease(t, clips + 0.7, clips + 0.85)).offset(y: 110)
             }
-            Words(text: "Everything you copied.", t: t, from: clips + 0.75, to: end, size: 100).offset(y: -400)
+            Words(text: "Everything you copied.", t: t, from: clips + 0.75, to: turn + 0.05, size: 100).offset(y: -400)
+            Words(text: "Even words in pictures.", t: t, from: turn, to: end, size: 100).offset(y: -400)
         }, clips, end)
     }
 
