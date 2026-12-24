@@ -42,14 +42,13 @@ log=$(mktemp)
 apps="${SNEGIR_APPS:-/Applications}"
 [[ -w "$apps" ]] || { apps="$HOME/Applications"; mkdir -p "$apps" }
 app="$apps/Snegir.app"
-if [[ -e "$app" ]]; then
-  [[ "$(defaults read "$app/Contents/Info" CFBundleIdentifier 2>/dev/null)" == app.snegir.mac ]] || stop "$app is a different app, not touching it."
-  osascript -e 'if application id "app.snegir.mac" is running then tell application id "app.snegir.mac" to quit' >/dev/null 2>&1 || true
-  sleep 1
-  rm -rf "$app"
-  # The permission belongs to the old build. Without this it looks granted but does not work.
-  tccutil reset Accessibility app.snegir.mac >/dev/null 2>&1 || true
-fi
+[[ ! -e "$app" || "$(defaults read "$app/Contents/Info" CFBundleIdentifier 2>/dev/null)" == app.snegir.mac ]] || stop "$app is a different app, not touching it."
+# An older copy may be running from anywhere, not only from Applications.
+osascript -e 'if application id "app.snegir.mac" is running then tell application id "app.snegir.mac" to quit' >/dev/null 2>&1 || true
+for i in {1..20}; do pgrep -xq Snegir || break; sleep 0.25; done
+rm -rf "$app"
+# The permission belongs to the old build. Without this it looks granted but does not work.
+tccutil reset Accessibility app.snegir.mac >/dev/null 2>&1 || true
 cp -R "$src/Snegir.app" "$app"
 open "$app"
 say "Done: $app"
