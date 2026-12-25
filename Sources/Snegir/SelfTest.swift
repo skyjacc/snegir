@@ -362,6 +362,30 @@ enum SelfTest {
         check(took < 0.3, "a long copy does not hold up the app while the clipboard window is closed (\(Journal.ms(took)))")
         ClipStore.shared.delete(many)
 
+        // A full history with one huge text in it, as after a week of work.
+        func seconds(_ f: () -> Void) -> Double { let t = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); f(); return Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - t) / 1e9 }
+        let huge = String(repeating: "Снегирь ест рябину, some words 17. ", count: 4600)
+        for i in 0..<200 { ClipStore.shared.add(Clip(kind: .text, text: i == 5 ? huge : "\(i) " + String(repeating: "строка из истории ", count: 60), app: "Notes")) }
+        let find = early.state
+        find.query = "нет такого"
+        let search = seconds { for _ in 0..<8 { _ = find.list } }
+        check(find.list.isEmpty && search < 0.12, "a search looks through the history once, not for every part of the window (\(Journal.ms(search)))")
+        ClipStore.shared.finish()
+        let history = Store.folder.appendingPathComponent("clips/clips.json")
+        func kept() -> String? { (try? Data(contentsOf: history)).flatMap { try? JSONDecoder().decode([Clip].self, from: $0) }?.first?.text }
+        ClipStore.shared.saver.suspend()
+        ClipStore.shared.add(Clip(kind: .text, text: "ещё одна", app: "Notes"))
+        let waiting = kept()
+        ClipStore.shared.saver.resume(); ClipStore.shared.finish()
+        check(waiting != "ещё одна" && kept() == "ещё одна", "a slow disk does not hold up the app, and the copy is still saved")
+        check(find.list.isEmpty, "a new copy that does not match stays out")
+        ClipStore.shared.add(Clip(kind: .text, text: "нет такого, а вот есть", app: "Notes"))
+        check(find.list.count == 1, "a new copy that matches appears in the search")
+        ClipStore.shared.delete(find.list[0])
+        early.close()
+        check(find.query.isEmpty && find.list.first?.text == "ещё одна", "a closed window keeps no search")
+        ClipStore.shared.clear()
+
         // The journal
         try? FileManager.default.removeItem(at: Journal.folder)
         Journal.note("secret"); _ = Journal.time("nothing") { 1 }

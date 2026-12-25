@@ -124,9 +124,13 @@ final class NoticeWatcher {
     var running: Bool { thread != nil }
 
     /// Called on every change of the settings and every two seconds: the Notification Centre may have been restarted.
+    private var center: NSRunningApplication?
+
     func check(_ on: Bool) {
         guard on, AXIsProcessTrusted() else { stop(); return }
-        guard let now = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.notificationcenterui").first?.processIdentifier else { return }
+        // Asking for it again every time can block; this one says itself when it has quit.
+        if center?.isTerminated != false { center = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.notificationcenterui").first }
+        guard let now = center?.processIdentifier else { return }
         if thread == nil {
             let ready = DispatchSemaphore(value: 0)
             let t = Thread { [weak self] in

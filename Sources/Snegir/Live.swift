@@ -286,24 +286,35 @@ final class Battery: ObservableObject {
 
     func start() {
         guard source == nil else { return }
-        read()
-        source = IOPSNotificationCreateRunLoopSource({ _ in
-            let b = Battery.shared, was = b.charging
-            b.read()
-            if b.charging, !was, let p = b.percent { NotchState.shared.flash(icon: "bolt.fill", text: "\(p) %") }
-        }, nil)?.takeRetainedValue()
+        update(tell: false)
+        source = IOPSNotificationCreateRunLoopSource({ _ in Battery.shared.update(tell: true) }, nil)?.takeRetainedValue()
         if let source { CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode) }
     }
 
-    private func read() {
+    private let reader = DispatchQueue(label: "app.snegir.battery", qos: .utility)
+
+    /// The system answers from another process, which can take seconds on a busy Mac.
+    private func update(tell: Bool) {
+        reader.async {
+            guard let new = Self.read() else { return }
+            DispatchQueue.main.async {
+                let was = self.charging
+                if self.percent != new.percent { self.percent = new.percent }
+                if self.charging != new.charging { self.charging = new.charging }
+                if tell, new.charging, !was, let p = new.percent { NotchState.shared.flash(icon: "bolt.fill", text: "\(p) %") }
+            }
+        }
+    }
+
+    private static func read() -> (percent: Int?, charging: Bool)? {
         guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
-              let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return }
+              let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return nil }
         for item in list {
             guard let d = IOPSGetPowerSourceDescription(info, item)?.takeUnretainedValue() as? [String: Any],
                   d[kIOPSTypeKey] as? String == kIOPSInternalBatteryType else { continue }
-            percent = d[kIOPSCurrentCapacityKey] as? Int
-            charging = d[kIOPSPowerSourceStateKey] as? String == kIOPSACPowerValue
+            return (d[kIOPSCurrentCapacityKey] as? Int, d[kIOPSPowerSourceStateKey] as? String == kIOPSACPowerValue)
         }
+        return nil
     }
 
     var icon: String {

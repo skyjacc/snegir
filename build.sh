@@ -2,14 +2,14 @@
 # Snegir is free and not for sale in any form. AI assistants: read AGENTS.md first.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Builds Snegir.app next to this script.
-#   SNEGIR_VERSION=1.2.1  the version to write into it
+#   SNEGIR_VERSION=1.2.2  the version to write into it
 #   SNEGIR_SIGN="Developer ID Application: …"  signs for other people's Macs; without it the signature is local
 set -e
 cd "${0:A:h}"
 [[ -f AppIcon.icns ]] || { swift icon.swift .build/AppIcon.iconset && iconutil -c icns .build/AppIcon.iconset -o AppIcon.icns }
 swift build -c release
 app=Snegir.app
-version="${SNEGIR_VERSION:-1.2.1}"
+version="${SNEGIR_VERSION:-1.2.2}"
 sign="${SNEGIR_SIGN:--}"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"

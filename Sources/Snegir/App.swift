@@ -55,6 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         pad.stopTouches()
         notch.stop()
         Store.shared.save()
+        ClipStore.shared.finish()
         Journal.shared.stop()
     }
 
