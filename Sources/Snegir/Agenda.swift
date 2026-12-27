@@ -79,7 +79,7 @@ final class Agenda: ObservableObject {
                 return Meeting(id: "\(e.calendarItemIdentifier) \(e.startDate.timeIntervalSince1970)", title: e.title ?? "", start: e.startDate, end: e.endDate, allDay: e.isAllDay, color: e.calendar?.color)
             }
             DispatchQueue.main.async {
-                guard let self, self.on else { return }
+                guard let self, self.on, self.store === store else { return }
                 if self.meetings != found { self.meetings = found }
                 self.update()
             }

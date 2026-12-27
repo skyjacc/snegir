@@ -67,13 +67,14 @@ struct SquareButton: ButtonStyle {
     var on = false
     var size = 30.0
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: size * 0.46, weight: .semibold))
-            .foregroundStyle(on ? Look.ink : Look.snow)
-            .id(on) // some symbols keep their old colour otherwise
+        // SwiftUI can keep the previous symbol tint after switching tabs in a nonactivating panel.
+        // Tint the silhouette so an active button always has a dark glyph on its light background.
+        (on ? Look.ink : Look.snow)
             .frame(width: size, height: size)
+            .mask { configuration.label.font(.system(size: size * 0.46, weight: .semibold)) }
             .background(RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
                 .fill(on ? Look.pearl : .white.opacity(configuration.isPressed ? 0.22 : 0.11)))
+            .opacity(configuration.isPressed && on ? 0.76 : 1)
             .contentShape(Rectangle())
     }
 }

@@ -26,6 +26,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         // A program that does not answer must not hold us up for the default six seconds.
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.25)
         Run.openClipboard = { [weak self] in self?.clips.toggle() }
+        Run.screenshot = { time in
+            guard Store.shared.s.clipboard, Store.shared.s.copyScreenshots, let folder = ScreenshotCopy.destination else { return }
+            ScreenshotCopy.shared.begin(in: folder, at: time)
+        }
         makeMenus()
         apply()
         Store.shared.onChange = { [weak self] in self?.apply() }
@@ -54,6 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         tap.stop()
         pad.stopTouches()
         notch.stop()
+        ScreenshotCopy.shared.stop()
         Store.shared.save()
         ClipStore.shared.finish()
         Journal.shared.stop()
@@ -67,7 +72,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if ok { Access.shared.granted() }
         Notices.shared.watcher.check(Store.shared.s.notch && Store.shared.s.notices)
         if ok, tap.quiet() > 2 { clips.prepare() }
-        if ok != tap.running { if ok { apply() } else { tap.stop() } }
+        let wanted = ok && Store.shared.s.needsInput
+        if wanted != tap.running { if wanted { apply() } else { tap.stop() } }
     }
 
     /// Starts and stops the parts to match the settings.
@@ -75,8 +81,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let s = Store.shared.s
         Journal.shared.check(s.journal)
         if menuLanguage != Language.current { makeMainMenu() }
-        gate.withLock { $0.rules = Gate.Rules(s) }
-        if s.pad || s.windows || s.clipboard || s.levelKeys { _ = tap.start() } else { tap.stop() }
+        tap.configure(s)
+        if s.needsInput { _ = tap.start() } else if tap.running { tap.stop() }
         tap.takeLevelKeys(s.levelKeys)
         if s.pad, !touching { touching = pad.startTouches() > 0 }
         if !s.pad, touching { pad.cancel(); pad.stopTouches(); touching = false }
@@ -84,11 +90,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         Notices.shared.watcher.check(s.notch && s.notices)
         if !s.notices { Notices.shared.clear() }
         Agenda.shared.check(s.notch && s.calendar)
-        if s.clipboard { ClipStore.shared.start(); ClipStore.shared.readPictures() } else { ClipStore.shared.stop() }
+        if !s.copyScreenshots { ScreenshotCopy.shared.stop() }
+        if s.clipboard {
+            ClipStore.shared.start()
+            ClipStore.shared.readPictures()
+        } else {
+            ClipStore.shared.stop()
+            if clips.visible { clips.close() }
+        }
 
+        applyShortcuts()
+    }
+
+    func applyShortcuts() {
+        let s = Store.shared.s
         var keys: [(KeyCombo, () -> Void)] = []
-        if s.windows { for (snap, k) in s.hotkeys { keys.append((k, { Journal.time("window.snap") { WindowMover.snapFront(snap) } })) } }
-        if s.clipboard { keys.append((KeyCombo(key: kVK_ANSI_V, command: true, control: true), { [weak self] in self?.clips.toggle() })) }
+        if s.clipboard { keys.append((KeyCombo.history, { [weak self] in self?.clips.toggle() })) }
+        if s.windows {
+            for snap in Snap.allCases {
+                guard let key = s.hotkeys[snap] else { continue }
+                keys.append((key, { Journal.time("window.snap") { WindowMover.snapFront(snap) } }))
+            }
+        }
         Hotkeys.shared.set(keys)
     }
 
@@ -107,8 +130,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     /// Gives text fields their usual editing shortcuts.
     private func makeMainMenu() {
         menuLanguage = Language.current
+        item?.button?.setAccessibilityLabel(tr("Снегирь"))
+        window?.title = tr("Снегирь")
         let main = NSMenu(), app = NSMenuItem(), edit = NSMenuItem()
         app.submenu = NSMenu()
+        app.submenu?.addItem(withTitle: tr("Настройки…"), action: #selector(openSettings), keyEquivalent: ",").target = self
+        app.submenu?.addItem(.separator())
         app.submenu?.addItem(withTitle: tr("Закрыть окно"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         app.submenu?.addItem(withTitle: tr("Завершить Снегирь"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         edit.submenu = NSMenu(title: tr("Правка"))
@@ -125,10 +152,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     func menuNeedsUpdate(_ m: NSMenu) {
         m.removeAllItems()
+        m.autoenablesItems = false
         let s = Store.shared.s
-        func add(_ title: String, _ action: Selector, on: Bool? = nil, key: String = "") {
+        func add(_ title: String, _ action: Selector, on: Bool? = nil, key: String = "", enabled: Bool = true) {
             let i = NSMenuItem(title: title, action: action, keyEquivalent: key)
             i.target = self
+            i.isEnabled = enabled
             if let on { i.state = on ? .on : .off }
             m.addItem(i)
         }
@@ -141,7 +170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         add(tr("Окна"), #selector(flipWindows), on: s.windows)
         add(tr("Буфер"), #selector(flipClipboard), on: s.clipboard)
         m.addItem(.separator())
-        add(tr("История буфера"), #selector(openClips))
+        add(tr("История буфера"), #selector(openClips), enabled: s.clipboard)
         add(tr("Не давать Mac уснуть"), #selector(flipAwake), on: Awake.shared.on)
         m.addItem(.separator())
         add(tr("Настройки…"), #selector(openSettings), key: ",")
@@ -177,15 +206,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         // With its window open Snegir is an ordinary program: it shows up in ⌘Tab and the Dock.
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         window?.makeKeyAndOrderFront(nil)
+    }
+
+    func applicationDidBecomeActive(_ n: Notification) {
+        if !Hotkeys.shared.failed.isEmpty { Hotkeys.shared.retry() }
+    }
+
+    func windowDidResignKey(_ n: Notification) {
+        if n.object as? NSWindow === window { Hotkeys.shared.endRecording() }
     }
 
     func windowWillClose(_ n: Notification) {
         guard n.object as? NSWindow === window else { return }
+        Hotkeys.shared.endRecording()
         Probe.shared.watching = false
         Health.shared.stop()
         NSApp.setActivationPolicy(.accessory)
-        DispatchQueue.main.async { self.window = nil }
+        DispatchQueue.main.async { [weak self, weak closing = window] in
+            if self?.window === closing, closing?.isVisible == false { self?.window = nil }
+        }
     }
 }
 
@@ -207,14 +248,19 @@ enum Main {
         }
         let app = NSApplication.shared
         if CommandLine.arguments.contains("--noticecheck") { app.setActivationPolicy(.accessory); NoticeCheck.run(); return }
-        if let i = CommandLine.arguments.firstIndex(of: "--shots"), CommandLine.arguments.count > i + 1 {
+        if let i = CommandLine.arguments.firstIndex(of: "--shots") {
+            guard CommandLine.arguments.count > i + 1 else { print("Usage: Snegir --shots <folder>"); exit(2) }
             app.setActivationPolicy(.prohibited)
-            Shots.run(to: CommandLine.arguments[i + 1])
-            return
+            let ok = TemporaryProfile.run { Shots.run(to: CommandLine.arguments[i + 1]); return true }
+            exit(ok ? 0 : 1)
         }
         #if DEBUG
         if CommandLine.arguments.contains("--replycheck") { app.setActivationPolicy(.accessory); ReplyCheck.run(); return }
-        if let i = CommandLine.arguments.firstIndex(of: "--promo") { app.setActivationPolicy(.prohibited); Promo.run(Array(CommandLine.arguments.dropFirst(i + 1))); return }
+        if let i = CommandLine.arguments.firstIndex(of: "--promo") {
+            app.setActivationPolicy(.prohibited)
+            let ok = TemporaryProfile.run { Promo.run(Array(CommandLine.arguments.dropFirst(i + 1))); return true }
+            exit(ok ? 0 : 1)
+        }
         #endif
         app.setActivationPolicy(.accessory)
         app.delegate = delegate

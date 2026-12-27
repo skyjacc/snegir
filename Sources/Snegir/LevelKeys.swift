@@ -20,13 +20,14 @@ final class LevelKeys {
     private var last = 0.0
     private var waiting: [Slider: [Key]] = [:]
 
-    init(side: SideBar) {
+    init(side: SideBar, observeDevices: Bool = true) {
         self.side = side
         side.turned = { [weak self] s, v in
             self?.known[s] = v
             self?.last = ProcessInfo.processInfo.systemUptime
             Levels.set(s, v)
         }
+        guard observeDevices else { return }
         Self.check()
         var a = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &a, Self.queue) { _, _ in Self.check() }

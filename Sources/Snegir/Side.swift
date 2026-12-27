@@ -223,6 +223,8 @@ final class LevelView: NSView {
 
 /// Slides the bar in from the edge of the screen on the same side as the finger.
 final class SideBar {
+    /// Tests drive the view with synthetic events, never over the user's pointer.
+    var presentsWindow = true
     /// The mouse is on the bar: a drag there is not the drag of a window.
     private(set) static var underMouse = false
     var turned: (Slider, Float) -> Void = { _, _ in }
@@ -285,6 +287,7 @@ final class SideBar {
         }
         visible = true
         left = l
+        guard presentsWindow else { panel.setFrame(to, display: false); return }
         panel.orderFrontRegardless()
         view.set(s, v)
         move(to, alpha: 1, seconds: 0.2)
@@ -300,6 +303,7 @@ final class SideBar {
             self.visible = false
             self.leaving = nil
             self.panel.ignoresMouseEvents = true
+            guard self.presentsWindow else { return }
             self.move(self.panel.frame.offsetBy(dx: self.hidden(self.left), dy: 0), alpha: 0, seconds: 0.22) { [weak self] in
                 if let self, !self.visible { self.panel.orderOut(nil) }
             }

@@ -26,7 +26,11 @@ Somebody wants a monthly payment for a rectangle that opens under your notch. So
 
 **Windows.** Drag to an edge, or press ⌃⌥ with the arrows. Halves, thirds, quarters, the next display. Hold ⌃⌥ to move a window from anywhere.
 
-**Clipboard.** Press ⌘ twice. Search, even for the words inside pictures, pin, paste as plain text, or change on the way: format JSON, strip tracking from links, sort lines.
+**Clipboard.** Press ⌘ twice or use ⌃⌘V. Hover over a row to preview it. Search includes words in pictures. Press ⌘P to pin the selection or ⌘K to transform it. Click or press Return to paste. Without Accessibility, the selection is copied and you can paste it with ⌘V. Text up to 8 MB keeps all its spaces and line breaks. If you copy several text selections, each one starts on a new line.
+
+If another app uses ⌃⌘V, open history from the Snegir menu. Once the shortcut is free, choose **Settings → Clipboard → Try again**.
+
+**Screenshots.** With “Copy ⌘⇧3 screenshots” enabled, Snegir copies the screenshot to the clipboard and history as soon as macOS saves the file. The floating thumbnail stays available, so saving can take a few seconds. This needs Accessibility and macOS may ask for access to the screenshot folder. Snegir waits up to 15 seconds for each file. If you take several screenshots in a row, the newest one stays on the clipboard. If you copy something else or pause history before the file is ready, your clipboard stays untouched. For an immediate copy without a file, press ⌃⌘⇧3.
 
 **Volume and brightness keys** show a slim bar at the side of the screen. Point at it and drag to set an exact percent.
 
@@ -73,7 +77,7 @@ By hand it is just as short. Change something in `Sources/Snegir`, then:
 
 ## Privacy
 
-Snegir has no account and no analytics, and it never goes online. Clipboard history stays on your Mac in a folder only your user can open; it is not encrypted. Items marked as passwords and card numbers are skipped. Your Mac itself reads the words in copied pictures; you can switch that off. The calendar is only read, and only if you allow it. Notifications are kept in memory only.
+Snegir has no account and no analytics, and it never goes online. Clipboard history stays on your Mac in a folder only your user can open; it is not encrypted. Snegir skips items marked as passwords and checks for card numbers copied on their own. Pause history before copying sensitive text. Your Mac itself reads the words in copied pictures; you can switch that off. The calendar is only read, and only if you allow it. Notifications are kept in memory only.
 
 ## Good to know
 

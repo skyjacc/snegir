@@ -2,18 +2,50 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 import AppKit
+import Carbon.HIToolbox
 import EventKit
 import SwiftUI
 
-/// `Snegir --selftest` checks the logic that needs no permissions or windows.
+/// Test and preview commands run in a separate process with a private, disposable profile.
+enum TemporaryProfile {
+    private(set) static var current: URL?
+
+    static func run(_ body: () -> Bool) -> Bool {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("snegir-selftest-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        } catch {
+            print("FAIL could not create temporary profile: \(error)")
+            return false
+        }
+        current = folder
+        defer { try? FileManager.default.removeItem(at: folder) }
+        guard Store.folder == folder else { print("FAIL storage is not isolated"); return false }
+        defer {
+            ClipStore.shared.finish()
+            Journal.shared.stop()
+        }
+        return body()
+    }
+}
+
 enum SelfTest {
+
     /// Holds up the main thread on purpose.
     private static var stalled = 0
     @inline(never) private static func stall(_ s: Double) { Thread.sleep(forTimeInterval: s); stalled += 1 }
 
     static func run() -> Bool {
+        TemporaryProfile.run(checkAll)
+    }
+
+    private static func checkAll() -> Bool {
         var failed = 0, passed = 0
         func check(_ ok: Bool, _ name: String) { if ok { passed += 1 } else { failed += 1; print("FAIL", name) } }
+        func waitFor(_ condition: () -> Bool, timeout: TimeInterval = 4) {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !condition(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.025)) }
+        }
 
         // Languages
         Language.use("ru")
@@ -90,12 +122,51 @@ enum SelfTest {
         check(Snap.zone(at: CGPoint(x: 600, y: 400), screen: full) == nil, "drag middle")
         check(Set(Snap.defaultHotkeys.values).count == Snap.allCases.count, "shortcuts are unique")
 
+        // Fake registrations let us test hotkey conflicts without taking a real shortcut.
+        var conflict = true
+        var attempts: [KeyCombo] = [], released: [KeyCombo] = [], eventIDs: [UInt32] = []
+        let keys = Hotkeys { combo, id in
+            eventIDs.append(id)
+            attempts.append(combo)
+            if combo == .history && conflict { return nil }
+            return { released.append(combo) }
+        }
+        let snapKey = Snap.defaultHotkeys[.left]!
+        let bindings: [(KeyCombo, () -> Void)] = [(.history, {}), (snapKey, {})]
+        keys.set(bindings)
+        check(keys.historyUnavailable && keys.failed == [.history], "a busy history shortcut is reported")
+        conflict = false
+        keys.set(bindings)
+        check(keys.failed.isEmpty && attempts == [.history, snapKey, .history] && released.isEmpty, "the history shortcut recovers without releasing active window bindings")
+        keys.set(bindings)
+        check(attempts.count == 3 && released.isEmpty, "unrelated preferences leave successful shortcuts alone")
+        keys.set([])
+        check(Set(released) == Set([.history, snapKey]) && released.count == 2, "the last two bindings release exactly once")
+
+        var fired = 0
+        let firstRecorder = UUID(), secondRecorder = UUID()
+        keys.set([(.history, { fired += 1 })])
+        let retired = eventIDs.last!
+        keys.beginRecording(firstRecorder)
+        keys.beginRecording(secondRecorder)
+        keys.set([(.history, { fired += 2 })])
+        keys.endRecording(firstRecorder)
+        check(keys.recording == secondRecorder && attempts.count == 4, "a previous recorder cannot restore bindings during a later recording")
+        keys.endRecording()
+        keys.trigger(retired)
+        check(fired == 0 && keys.recording == nil && attempts.count == 5, "leaving settings restores the hotkey and ignores events from the retired binding")
+        keys.trigger(eventIDs.last!)
+        check(fired == 2 && !keys.historyUnavailable, "the new hotkey uses the current action")
+        keys.set([])
+
         // Clipboard
+        check(ClipKind.guess("https://") == .text, "a URL with no host is plain text")
         check(ClipKind.guess("https://example.com/a?b=1") == .link, "link")
         check(ClipKind.guess("#E5443B") == .color, "colour")
         check(ClipKind.guess("func a() {\n  return 1;\n}") == .code, "code")
         check(ClipKind.guess("Купить молоко; хлеб") == .text, "text")
         check(ClipStore.looksLikeCard("4242 4242 4242 4242"), "card number skipped")
+        check(ClipStore.looksLikeCard("4242\u{00A0}4242\u{202F}4242 4242"), "cards with non-breaking spaces are skipped")
         check(!ClipStore.looksLikeCard("+49 30 1234567"), "phone kept")
         check(!ClipStore.looksLikeCard("1234 5678 9012 3456"), "other digits kept")
         check(Transform.cleanLink.apply("https://a.com/x?utm_source=q&id=5&fbclid=z") == "https://a.com/x?id=5", "tracking removed")
@@ -111,7 +182,7 @@ enum SelfTest {
         let oldClip = Data(#"[{"id":"6F9619FF-8B86-D011-B42D-00CF4FC964FF","kind":"image","text":"","paths":[],"image":"a.png","app":"","date":0,"pinned":false}]"#.utf8)
         check((try? JSONDecoder().decode([Clip].self, from: oldClip))?.first.map { $0.words == nil } == true, "history of version 1.0 is still read")
         check(Reading.clean(["Оплата", "4242 4242 4242 4242", "спасибо"]) == "Оплата\nспасибо", "card numbers in pictures are skipped")
-        let sheet = FileManager.default.temporaryDirectory.appendingPathComponent("snegir-\(UUID().uuidString).png")
+        let sheet = Store.folder.appendingPathComponent("sheet.png")
         let page = NSImage(size: CGSize(width: 600, height: 160), flipped: false) { r in
             NSColor.white.setFill(); r.fill()
             ("Снегирь ест рябину" as NSString).draw(at: CGPoint(x: 30, y: 90), withAttributes: [.font: NSFont.systemFont(ofSize: 30), .foregroundColor: NSColor.black])
@@ -120,7 +191,6 @@ enum SelfTest {
         }
         try? page.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:))?.representation(using: .png, properties: [:])?.write(to: sheet)
         let found = Reading.words(in: sheet)
-        try? FileManager.default.removeItem(at: sheet)
         check(found?.contains("рябину") == true && found?.contains("Thursday") == true, "text in a picture is read: \(found ?? "failed")")
         check(Reading.words(in: URL(fileURLWithPath: "/nowhere.png")) == nil, "a failure is not taken for a picture without words")
 
@@ -141,13 +211,27 @@ enum SelfTest {
         // Knocks of the trackpad
         check(Haptic.mark(from: 0.51, to: 0.52) == nil && Haptic.mark(from: 0.54, to: 0.56) == .step && Haptic.mark(from: 0.56, to: 0.54) == .step && Haptic.mark(from: 0.97, to: 1) == .end && Haptic.mark(from: 0.02, to: 0) == .end && Haptic.mark(from: 1, to: 1) == nil, "knocks every five percent and at the ends")
         check(!NotchState.isAirDrop(CGPoint(x: 200, y: 100)) && NotchState.isAirDrop(CGPoint(x: 520, y: 100)), "files go to the side they are dropped on")
+        check(![CGPoint(x: 500, y: 8), CGPoint(x: 590, y: 210), CGPoint(x: 618, y: 110)].contains { NotchState.isAirDrop($0) }, "the toolbar and padding are not AirDrop targets")
+        check(NotchState.shelf(adding: ["b", "b", "c"], to: ["a", "b"]) == ["b", "c", "a"], "shelf removes duplicates in the same drop and keeps the new order")
+        check(NotchState.shelf(adding: (0...39).map(String.init), to: []).count == 30, "shelf holds at most thirty distinct paths")
+        var reduced = Settings()
+        reduced.notices = false; reduced.clipboard = false
+        check(NotchTab.visible(reduced) == [.home, .timer, .shelf, .notes], "disabled tabs have no active button")
+        reduced.pad = false; reduced.levelKeys = false; reduced.windows = false
+        check(!reduced.needsInput, "idle settings do not keep starting the input tap")
 
         // Clipboard reading, on a private pasteboard
         let cs = ClipStore.shared
-        cs.clear()
+        check(cs.items.isEmpty, "the test clipboard starts with an empty history")
         cs.board = NSPasteboard.withUniqueName()
+        defer { cs.board.releaseGlobally() }
         func put(_ f: (NSPasteboard) -> Void) { cs.board.clearContents(); f(cs.board); cs.poll(wait: true) }
         cs.poll(wait: true)
+        Store.shared.s.clipboard = false
+        put { $0.setString("after switch off", forType: .string) }
+        check(cs.items.isEmpty, "turning off clipboard history takes effect before the delayed settings save")
+        Store.shared.s.clipboard = true
+        cs.clear()
         put { $0.setString("первая", forType: .string) }
         put { $0.setString("https://a.com", forType: .string) }
         check(cs.items.map(\.text) == ["https://a.com", "первая"], "copies are remembered, newest first")
@@ -167,10 +251,268 @@ enum SelfTest {
         while painted == nil, Date() < soon { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
         check(painted != nil && max(painted!.size.width, painted!.size.height) <= 360, "a small picture is made aside")
         cs.copy(cs.items[2])
+        check(NotchState.shared.flash?.text == tr("Скопировано"), "copy feedback never shows private contents")
         cs.poll(wait: true)
         check(cs.board.string(forType: .string) == "первая" && cs.items.count == 4, "own copies are not recorded")
+        cs.copy(Clip(kind: .image, image: "unavailable.png"))
+        check(cs.board.string(forType: .string) == "первая", "a missing picture cannot erase the pasteboard")
+        cs.board.clearContents()
+        cs.board.setString("pause race", forType: .string)
+        cs.poll()
+        cs.paused = true
+        cs.paused = false
+        cs.board.clearContents()
+        cs.board.setString("stop race", forType: .string)
+        cs.poll()
+        cs.stop()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        check(cs.items.count == 4, "pausing or stopping invalidates a pending read")
+        for item in cs.items where item.text == "pause race" || item.text == "stop race" { cs.delete(item) }
+
+        // Moving between categories and hovering must keep the preview and paste target together.
+        let panel = ClipPanelState()
+        let unchanged = cs.board.changeCount
+        panel.hover(3)
+        check(panel.index == 3 && panel.list.dropFirst(panel.index).first?.kind == .link && cs.board.changeCount == unchanged, "hover selects a row without writing to the pasteboard")
+        panel.kind = .link
+        check(panel.index == 0 && panel.list.map(\.text) == ["https://a.com"], "the links filter selects its first result")
+        panel.kind = .text
+        check(panel.list.map(\.text) == ["первая"] && panel.matches(.link).count == 1, "changing the filter changes the row at the same index")
+        panel.kind = .color
+        panel.hover(1)
+        check(panel.list.isEmpty && panel.index == 0, "an empty filter cannot select a stale row")
+        panel.kind = nil
+        panel.query = "https"
+        check(panel.matches(.text).isEmpty && panel.list.count == 1, "category counts follow the search")
+        panel.reset()
+        panel.hover(1); panel.move(1)
+        check(panel.index == 2 && panel.list.dropFirst(panel.index).first?.kind == .text, "arrow keys continue from the hovered row")
+        let toPin = panel.selected?.id
+        panel.togglePin()
+        check(panel.index == 0 && panel.selected?.id == toPin && panel.selected?.pinned == true, "pinning keeps the preview and paste target together")
+        panel.togglePin()
+        check(panel.index == 2 && panel.selected?.id == toPin && panel.selected?.pinned == false, "unpinning restores the position and selection")
+        panel.presented = false
+        panel.hover(0)
+        check(panel.index == 2, "a hidden panel ignores the mouse")
+        put { $0.setString("https://example.org/test", forType: .URL) }
+        check(cs.items.first?.kind == .link && cs.items.first?.text == "https://example.org/test", "a URL without a plain text item is kept")
         cs.clear()
-        cs.board.releaseGlobally()
+        // Clearing and then writing does not advance the pasteboard's count twice.
+        cs.board.clearContents()
+        let emptyChange = cs.board.changeCount
+        cs.poll(wait: true)
+        cs.board.setString("delayed value", forType: .string)
+        cs.poll(wait: true)
+        check(cs.board.changeCount == emptyChange && cs.items.first?.text == "delayed value", "a late writer can fill an empty pasteboard with the same change count")
+        cs.clear()
+        func fragments(_ values: [String], concealed: Bool = false) {
+            let parts = values.map { value in
+                let item = NSPasteboardItem()
+                item.setString(value, forType: .string)
+                return item
+            }
+            if concealed { parts.last?.setData(Data(), forType: .init("org.nspasteboard.ConcealedType")) }
+            put { $0.writeObjects(parts) }
+        }
+        let pieces = ["   первый 🐦  ", "line two\nline three", "last "]
+        fragments(pieces)
+        check(cs.items.count == 1 && cs.items.first?.text == pieces.joined(separator: "\n"), "multi-selection keeps all text fragments and spacing")
+        cs.clear()
+        fragments(["first", "private"], concealed: true)
+        fragments(["first", "4242 4242 4242 4242"])
+        check(cs.items.isEmpty, "a protected second fragment never saves a partial or sensitive selection")
+        fragments(["4242", "4242", "4242", "4242"])
+        check(cs.items.isEmpty, "a card copied as separate selection fragments stays out of the history")
+        cs.clear()
+        cs.board.clearContents()
+        cs.board.setString("last before quit", forType: .string)
+        cs.poll()
+        cs.finish()
+        let onDisk = try? Data(contentsOf: Store.folder.appendingPathComponent("clips/clips.json"))
+        check(onDisk.flatMap { try? JSONDecoder().decode([Clip].self, from: $0) }?.first?.text == "last before quit", "quitting waits for classification as well as disk writes")
+        cs.clear()
+        cs.board.clearContents()
+        cs.board.setString("discard in flight", forType: .string)
+        cs.poll()
+        cs.clear()
+        cs.finish()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        check(cs.items.isEmpty, "clearing in-flight reads leaves no copy after the writer drains")
+        cs.add(Clip(kind: .text, text: "selected"))
+        cs.add(Clip(kind: .text, text: "above"))
+        let browsing = ClipPanelState()
+        browsing.hover(1)
+        let watched = browsing.selected?.id
+        cs.add(Clip(kind: .text, text: "arrived"))
+        check(browsing.selected?.text == "selected" && browsing.index == 2, "a new copy keeps the preview on the explicitly chosen row")
+        cs.add(Clip(kind: .text, text: "selected"))
+        check(browsing.selected?.id == watched && browsing.index == 0, "recopying the selected text keeps its identity as it moves up")
+        browsing.reset()
+        cs.add(Clip(kind: .text, text: "newest"))
+        check(browsing.selected?.text == "newest", "opening a fresh list follows the newest copy")
+        cs.clear()
+        let fullCopy = " \n" + String(repeating: "строка 🐦 123\n", count: 50_000) + "КОНЕЦ\n  "
+        put { $0.setString(fullCopy, forType: .string) }
+        cs.finish()
+        let saved = try? Data(contentsOf: Store.folder.appendingPathComponent("clips/clips.json"))
+        let restored = saved.flatMap { try? JSONDecoder().decode([Clip].self, from: $0) }?.first
+        check(fullCopy.utf8.count > 1_000_000 && restored?.text == fullCopy, "a large copy survives saving and loading, including the end")
+        cs.board.clearContents()
+        if let restored { cs.copy(restored) }
+        check(cs.board.string(forType: .string) == fullCopy, "a large copy pastes in full with its whitespace")
+        let editing = ClipPanelState()
+        editing.source = Clip(kind: .text, text: fullCopy)
+        check(editing.transforms.isEmpty, "a long transformation returns to the UI before computing results")
+        editing.reset()
+        editing.source = Clip(kind: .text, text: "fresh value")
+        waitFor { !editing.transforms.isEmpty }
+        check(editing.transforms.first(where: { $0.0 == .upper })?.1 == "FRESH VALUE", "cancelling a long transform lets a new one start immediately")
+        let longInput = String(repeating: "abc", count: 40_000)
+        editing.source = Clip(kind: .text, text: longInput)
+        waitFor { editing.transforms.contains(where: { $0.0 == .upper }) }
+        check(editing.transforms.first(where: { $0.0 == .upper })?.1 == longInput.uppercased(), "a finished transform contains the whole copy and never a previous result")
+        editing.reset()
+        check(editing.transforms.isEmpty, "closing the panel discards transformations")
+        let preview = ClipTextView(frame: .zero)
+        let unbroken = String(repeating: "z", count: 4095) + "🐦" + String(repeating: "а", count: 9200) + "\nEND"
+        preview.show(unbroken)
+        func selectedText(_ r: NSRange) -> String? {
+            preview.setSelectedRange(r)
+            cs.board.clearContents()
+            guard preview.writeSelection(to: cs.board, types: preview.writablePasteboardTypes) else { return nil }
+            return cs.board.string(forType: .string)
+        }
+        check(preview.string.hasSuffix("\nEND") && selectedText(NSRange(location: 0, length: (preview.string as NSString).length)) == unbroken, "preview wraps never change the copied text")
+        check(selectedText(NSRange(location: 4094, length: 5)) == "z🐦а", "a partial selection across a preview wrap preserves the emoji")
+        preview.show("short\ntext")
+        check(selectedText(NSRange(location: 0, length: 10)) == "short\ntext", "a different preview forgets the old wraps")
+        cs.clear()
+        put { $0.setString(String(repeating: "a", count: ClipStore.textLimit + 1), forType: .string) }
+        check(cs.textTooLarge && cs.items.isEmpty, "a copy over the limit is flagged, never truncated")
+        put { $0.setString("next", forType: .string) }
+        check(!cs.textTooLarge && cs.items.first?.text == "next", "the next copy clears the size warning")
+        let originalLimit = Store.shared.s.historyLimit
+        Store.shared.s.historyLimit = 20
+        if let first = cs.items.first { cs.pin(first) }
+        for i in 1...21 { cs.add(Clip(kind: .text, text: "entry \(i)")) }
+        check(cs.items.count == 21 && cs.items.last?.pinned == true && !cs.items.contains { $0.text == "entry 1" }, "pinned copies do not consume the ordinary history limit")
+        if let pinned = cs.items.last { cs.pin(pinned) }
+        Store.shared.s.historyLimit = originalLimit
+        cs.clear()
+        cs.finish()
+        // Exercise a real filesystem notification and a private pasteboard. Never capture this Mac's screen.
+        let shots = Store.folder.appendingPathComponent("Fake Desktop", isDirectory: true)
+        try? FileManager.default.createDirectory(at: shots, withIntermediateDirectories: true)
+        let sample = (try? Data(contentsOf: sheet)) ?? Data()
+        func writeShot(_ name: String, marked: Bool = true) -> URL {
+            let url = shots.appendingPathComponent(name + ".png")
+            try? sample.write(to: url)
+            if marked {
+                let marker = (try? PropertyListSerialization.data(fromPropertyList: true, format: .binary, options: 0)) ?? Data()
+                _ = marker.withUnsafeBytes { setxattr(url.path, "com.apple.metadata:kMDItemIsScreenCapture", $0.baseAddress, $0.count, 0, 0) }
+            }
+            return url
+        }
+        let screenCopy = ScreenshotCopy.shared
+        let beforeShot = cs.board.changeCount
+        screenCopy.begin(in: shots)
+        _ = writeShot("ordinary", marked: false)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        check(cs.board.changeCount == beforeShot && cs.items.isEmpty, "ordinary images in the target folder are ignored")
+        let image = writeShot("saved")
+        waitFor { !cs.items.isEmpty }
+        check(!sample.isEmpty && cs.board.data(forType: .png) == sample && (try? Data(contentsOf: image)) == sample, "a new screenshot goes to the pasteboard and the original file stays intact")
+        cs.poll(wait: true)
+        check(cs.items.count == 1 && cs.items.first?.kind == .image, "a copied screenshot is recorded once")
+        check(ScreenshotCopy.picture(image, since: Date().addingTimeInterval(1)) == nil, "previous screenshots cannot be imported")
+        let unmarked = writeShot("not-a-capture", marked: false)
+        let flag = try! PropertyListSerialization.data(fromPropertyList: false, format: .binary, options: 0)
+        _ = flag.withUnsafeBytes { setxattr(unmarked.path, "com.apple.metadata:kMDItemIsScreenCapture", $0.baseAddress, $0.count, 0, 0) }
+        check(ScreenshotCopy.picture(unmarked, since: .distantPast) == nil, "a false screenshot marker is not a capture")
+        let link = shots.appendingPathComponent("link.png")
+        try? FileManager.default.createSymbolicLink(at: link, withDestinationURL: image)
+        check(ScreenshotCopy.picture(link, since: .distantPast) == nil, "symbolic links are never loaded as screenshots")
+        screenCopy.begin(in: shots)
+        cs.board.clearContents(); cs.board.setString("later", forType: .string)
+        _ = writeShot("late")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        check(cs.board.string(forType: .string) == "later" && cs.items.count == 1, "a delayed thumbnail never overwrites a newer copy")
+        screenCopy.stop()
+        screenCopy.begin(in: shots)
+        cs.paused = true
+        _ = writeShot("paused")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        check(cs.board.string(forType: .string) == "later", "pausing cancels a pending screenshot")
+        cs.paused = false
+        cs.clear()
+        // With no floating thumbnail, the file can be ready before the app gets CPU time.
+        let shortcut = Date()
+        _ = writeShot("fast")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        screenCopy.begin(in: shots, at: shortcut)
+        waitFor { !cs.items.isEmpty }
+        check(cs.board.data(forType: .png) == sample && cs.items.count == 1, "a screenshot saved before the main queue catches up is still copied")
+        screenCopy.stop()
+        cs.clear()
+        let small = NSBitmapImageRep(data: dot.tiffRepresentation!)!.representation(using: .png, properties: [:])!
+        func metadata(_ name: String, _ value: Any, on url: URL) {
+            let data = try! PropertyListSerialization.data(fromPropertyList: value, format: .binary, options: 0)
+            _ = data.withUnsafeBytes { setxattr(url.path, "com.apple.metadata:" + name, $0.baseAddress, $0.count, 0, 0) }
+        }
+        let region = writeShot("region")
+        metadata("kMDItemScreenCaptureType", "selection", on: region)
+        check(ScreenshotCopy.picture(region, since: .distantPast) == nil, "an area capture cannot fulfil a full-screen request")
+        metadata("kMDItemScreenCaptureType", "window", on: region)
+        check(ScreenshotCopy.picture(region, since: .distantPast) == nil, "a window capture cannot fulfil a full-screen request")
+        metadata("kMDItemScreenCaptureType", "display", on: region)
+        check(ScreenshotCopy.picture(region, since: .distantPast)?.png == sample, "a display capture is eligible")
+        func writeSmall(_ name: String) -> URL {
+            let url = shots.appendingPathComponent(name + ".png")
+            try? small.write(to: url, options: .atomic)
+            metadata("kMDItemIsScreenCapture", true, on: url)
+            return url
+        }
+        func storedImages() -> [Data] {
+            cs.items.compactMap { clip in
+                guard let name = clip.image else { return nil }
+                return try? Data(contentsOf: Store.folder.appendingPathComponent("clips").appendingPathComponent(name))
+            }
+        }
+        // Two shortcuts before either thumbnail has disappeared.
+        screenCopy.begin(in: shots)
+        screenCopy.begin(in: shots)
+        let firstFile = writeShot("burst1")
+        waitFor { cs.items.count == 1 }
+        metadata("kMDItemIsScreenCapture", true, on: firstFile)
+        _ = writeSmall("burst2")
+        waitFor({ cs.items.count == 2 }, timeout: 2)
+        check(storedImages() == [small, sample] && cs.board.data(forType: .png) == small, "two overlapping full-screen shortcuts keep both images without duplicates")
+        screenCopy.stop()
+        cs.clear()
+        // The first file is older, but its metadata arrives after the second copy.
+        screenCopy.begin(in: shots)
+        let earlier = writeShot("late-flag", marked: false)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+        screenCopy.begin(in: shots)
+        _ = writeSmall("newer")
+        waitFor { cs.items.count == 1 }
+        metadata("kMDItemIsScreenCapture", true, on: earlier)
+        waitFor({ cs.items.count == 2 }, timeout: 2)
+        check(storedImages() == [small, sample] && cs.board.data(forType: .png) == small, "late metadata backfills an earlier screenshot without replacing a newer one")
+        screenCopy.stop()
+        cs.clear()
+        screenCopy.begin(in: shots)
+        screenCopy.begin(in: shots)
+        _ = writeShot("first-before-text")
+        waitFor { cs.items.count == 1 }
+        cs.board.clearContents()
+        cs.board.setString("manual change", forType: .string)
+        _ = writeSmall("after-text")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.45))
+        check(cs.items.count == 1 && cs.board.string(forType: .string) == "manual change", "a manual copy wins over the rest of a burst")
+        screenCopy.stop()
+        cs.clear()
 
         // Trackpad, with made-up fingers
         var did: [String] = []
@@ -179,6 +521,7 @@ enum SelfTest {
         Haptic.intercept = { knocks.append($0) }
         Store.shared.s.showPad = false
         let pad = PadEngine()
+        pad.side.presentsWindow = false
         pad.keyIsDown = { true }
         func stroke(_ p: [CGPoint]) { for q in p { pad.touches([Finger(id: 1, p: q)]) }; pad.touches([]) }
         let circle = Shape.builtin[0].samples[6].map { CGPoint(x: 0.5 + $0.x * 0.12, y: 0.4 + $0.y * 0.19) }
@@ -251,22 +594,22 @@ enum SelfTest {
         check(LevelKeys.key(media(1, [.option, .shift]))?.key == .turn(.volume, up: false, fine: true), "small steps with option and shift")
         check(LevelKeys.key(media(0, .option)) == nil && LevelKeys.key(media(2, .command)) == nil && LevelKeys.key(media(16)) == nil, "other keys stay with macOS")
         check(LevelKeys.next(0.5, up: true, fine: false) == 0.5625 && LevelKeys.next(0.53, up: false, fine: false) == 0.5 && LevelKeys.next(0.02, up: false, fine: false) == 0 && LevelKeys.next(1, up: true, fine: true) == 1, "steps like those of macOS")
-        let bar = SideBar(), lk = LevelKeys(side: bar)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2)) // it has looked at the devices by now
+        let bar = SideBar(), lk = LevelKeys(side: bar, observeDevices: false)
+        bar.presentsWindow = false
         var moved: [Float] = []
         Levels.intercept = { moved.append($1) }
         lk.read = { done in DispatchQueue.main.async { done([.volume: 0.5, .brightness: 0.5]) } }
         LevelKeys.able.withLock { $0 = [.volume] }
         check(lk.take(media(0)) && lk.take(media(0)) && lk.take(media(0, down: false)), "macOS does not see the key")
         check(!lk.take(media(2)), "a level we cannot change stays with macOS")
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        waitFor { moved.count >= 2 && bar.visible }
         check(moved == [0.5625, 0.625] && bar.visible, "two presses, two steps, our bar: \(moved)")
-        RunLoop.main.run(until: Date().addingTimeInterval(1.4))
+        waitFor { !bar.visible }
         check(!bar.visible, "the bar leaves after the key")
         // The mouse on the bar
         moved = []
         lk.press(.turn(.volume, up: true, fine: false))
-        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        waitFor { bar.visible }
         bar.view.hovered(true)
         check(SideBar.underMouse && bar.view.hot, "the bar feels the mouse")
         func mouse(_ t: NSEvent.EventType, _ y: CGFloat) -> NSEvent {
@@ -284,7 +627,7 @@ enum SelfTest {
         check(moved.count == 5, "a click on the picture changes nothing")
         let wd = WindowDrag(); wd.down(.zero, right: false, grab: true); wd.up()
         bar.view.hovered(false)
-        RunLoop.main.run(until: Date().addingTimeInterval(1.1))
+        waitFor { !bar.visible }
         check(!bar.visible && !SideBar.underMouse && !bar.view.hot, "the bar leaves after the mouse")
         check(Health.skipped(1.0 / 60, frame: 1.0 / 60) == 0 && Health.skipped(3.0 / 60, frame: 1.0 / 60) == 2, "missed frames are counted")
         let e = CGEvent(source: nil)!
@@ -299,10 +642,14 @@ enum SelfTest {
         let ns = Notices.shared, state = NotchState.shared
         let hi = Notice(id: "1", app: "Почта", title: "Анна", subtitle: "Встреча", body: "Завтра\nв десять")
         check(hi.line == "Встреча, Завтра в десять", "a notification fits one line")
+        state.copied()
         ns.add(hi, seconds: 0.2)
+        check(state.live == .notice, "an incoming banner takes priority over a copy confirmation")
         var again = hi; again.id = "2"
         ns.add(again, seconds: 0.2)
         check(ns.items.count == 1 && ns.fresh?.id == "2" && ns.unread == 1, "the same banner in a stack is not a second one")
+        state.copied()
+        check(state.live == .notice, "a clipboard confirmation never covers a notification")
         let whole = state.openSize
         state.peek = true
         let card = state.openSize
@@ -348,6 +695,23 @@ enum SelfTest {
         check(ns.items.count == Notices.limit && ns.items.first?.title == "39" && ns.unread == Notices.limit, "the list is limited")
         ns.seen(); ns.clear()
         check(ns.items.isEmpty && ns.fresh == nil && ns.unread == 0 && Notices.url(of: "../x") == nil && Notices.url(of: "Finder") != nil, "the list is cleared")
+        ns.add(hi)
+        ns.seen()
+        var update = hi
+        update.id = "progress"; update.body = "50%"
+        ns.add(update)
+        update.body = "100%"
+        ns.add(update)
+        check(ns.items.count == 2 && ns.items.first?.body == "100%" && ns.unread == 1, "a banner update has one identity and one unread badge")
+        ns.remove(update)
+        check(ns.items.count == 1 && ns.unread == 0 && ns.fresh == nil, "removing the only unread banner keeps older read messages without a badge or a preview")
+        ns.clear()
+        ns.add(hi)
+        Answer.shared.words = "draft"
+        ns.add(again)
+        check(ns.fresh?.id == hi.id && Answer.shared.words == "draft", "a duplicate banner with a new identifier cannot retarget a draft")
+        Answer.shared.reset()
+        ns.clear()
         check(Health.memory() > 5 && Health.cpuSeconds() > 0 && Health.shared.report.contains("Кадры"), "the report has its figures")
         Levels.intercept = nil
 
@@ -385,20 +749,30 @@ enum SelfTest {
         early.close()
         check(find.query.isEmpty && find.list.first?.text == "ещё одна", "a closed window keeps no search")
         ClipStore.shared.clear()
+        ClipStore.shared.finish()
 
         // The journal
-        try? FileManager.default.removeItem(at: Journal.folder)
+        var session = Journal.Sums()
+        for i in 1...115 {
+            session.record(Journal.Freeze(date: Date(), seconds: 0.3, ours: i <= 64, place: "event \(i)"))
+        }
+        check(session.freezeCount == 115 && session.ownFreezeCount == 64, "counts include freezes that left the recent history")
+        check(session.freezes.count == 100 && session.freezes.first?.place == "event 16" && session.freezes.last?.place == "event 115", "only the last 100 freezes stay in memory")
+        let summary = Health.journal(session)
+        check(summary.contains("freezes: 115\n") && summary.contains("event 104\n") && !summary.contains("event 103\n") && summary.hasSuffix("event 115"), "the report totals the whole session and lists its last twelve freezes")
         Journal.note("secret"); _ = Journal.time("nothing") { 1 }
         check(!Journal.running && !FileManager.default.fileExists(atPath: Journal.folder.path) && Journal.now.counts.isEmpty, "switched off, the journal writes nothing")
         try? FileManager.default.createDirectory(at: Journal.folder, withIntermediateDirectories: true)
         for d in 10...19 { try? Data("x".utf8).write(to: Journal.folder.appendingPathComponent("2020-01-\(d).txt")) }
         Journal.shared.check(true)
+        check(Journal.now.freezeCount == 0 && Journal.now.ownFreezeCount == 0, "a new journal starts with zero freezes")
         RunLoop.main.run(until: Date().addingTimeInterval(0.6))
         // A busy Mac may really hold this up for a moment, but never that long and not in that function.
         let calm = Journal.now.freezes.filter { $0.seconds > 0.6 || $0.place.contains("stall") }.count
         Journal.step("a test")
         stall(0.9)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+        // Resolving symbols may take longer than the stall on a busy Mac.
+        waitFor({ Journal.now.freezes.contains(where: { $0.place.contains("stall") }) }, timeout: 12)
         let caught = Journal.now.freezes.last { $0.place.contains("stall") }
         check(calm == 0 && caught.map { $0.ours && $0.seconds > 0.6 && $0.seconds < 3 && $0.place.contains("after: a test") && $0.place.contains("worked ") } ?? false, "a freeze is caught with its place: \(Journal.now.freezes)")
         Journal.took("test.fast", 0.001); Journal.took("test.fast", 0.003); Journal.took("test.bad", 0.02, ok: false)
@@ -414,7 +788,11 @@ enum SelfTest {
         // Keys, as the event tap would see them
         let input = InputTap(pad: pad)
         gate.withLock { $0 = Gate(); $0.rules = Gate.Rules(Settings()) }
-        func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.04)) }
+        func settle() {
+            var drained = false
+            DispatchQueue.main.async { drained = true }
+            waitFor { drained }
+        }
         func flags(_ raw: UInt64) { let e = CGEvent(source: nil)!; e.type = .flagsChanged; e.flags = CGEventFlags(rawValue: raw); input.watch(.flagsChanged, e) }
         var typed = 0.0
         input.quiet = { ProcessInfo.processInfo.systemUptime - typed }
@@ -450,7 +828,60 @@ enum SelfTest {
         flags(left); flags(0x100); settle(); check(opened == 1, "two taps open the history")
         for _ in 0..<2 { flags(left); Thread.sleep(forTimeInterval: 0.01); typed = ProcessInfo.processInfo.systemUptime; Thread.sleep(forTimeInterval: 0.01); flags(0x100) }; settle()
         check(opened == 1, "copying twice does not")
+        for _ in 0..<2 {
+            flags(left); flags(left | 0x20000)
+            typed = ProcessInfo.processInfo.systemUptime
+            Thread.sleep(forTimeInterval: 0.01)
+            flags(left); flags(0x100)
+        }
+        settle()
+        check(opened == 1, "releasing shift before command after screenshots is not a double tap")
+        gate.withLock { $0.used = true }
+        flags(left); flags(0x100); flags(left); flags(0x100); settle()
+        check(opened == 2, "using the right-command trackpad does not disable left-command double taps")
+        flags(left); flags(0x100)
+        Thread.sleep(forTimeInterval: 0.01)
+        typed = ProcessInfo.processInfo.systemUptime
+        Thread.sleep(forTimeInterval: 0.01)
+        flags(left); flags(0x100); settle()
+        check(opened == 2, "a keystroke between command taps breaks the double tap")
+        flags(right); flags(right | 0x20000)
+        _ = input.handle(.keyDown, key)
+        flags(right); settle()
+        check(!pad.held && !gate.withLock { $0.held }, "releasing shift after a shortcut cannot restart the trackpad while command is still held")
+        flags(0x100); settle()
         Run.openClipboard = {}
+        var screenshots = 0
+        Run.screenshot = { _ in screenshots += 1 }
+        let shotKey = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_3), keyDown: true)!
+        flags(left); flags(left | 0x20000)
+        shotKey.flags = [.maskCommand, .maskShift]
+        check(armed() && !input.handle(.keyDown, shotKey) && shotKey.flags == [.maskCommand, .maskShift], "the system receives the original screenshot chord")
+        shotKey.flags.insert(.maskControl)
+        check(!input.handle(.keyDown, shotKey), "control-shift-command-3 remains a native clipboard shortcut")
+        flags(0x100); settle()
+        check(screenshots == 1, "only the file-producing screenshot shortcut arms copying")
+        gate.withLock { $0.rules.copyScreenshots = false }
+        shotKey.flags.remove(.maskControl)
+        _ = input.handle(.keyDown, shotKey); settle()
+        check(screenshots == 1, "the screenshot switch disables automatic copies")
+        Run.screenshot = { _ in }
+
+        var active = Gate()
+        var rules = Settings()
+        active.rules = Gate.Rules(rules)
+        active.held = true; active.drawing = true; active.touch = .control; active.used = true
+        active.grabbing = true
+        rules.language = "en"
+        active.rules = Gate.Rules(rules)
+        check(active.held && active.grabbing && active.drawing, "unrelated settings preserve active gestures")
+        rules.trigger = .rightOption
+        active.rules = Gate.Rules(rules)
+        check(!active.held && !active.drawing && active.touch == .none && !active.used && active.grabbing, "a trigger change releases the old trackpad gesture only")
+        active.held = true; active.swallowUp = true; active.controlLift = 1
+        rules.windows = false; rules.pad = false
+        active.rules = Gate.Rules(rules)
+        check(!active.busy && active.controlLift == 0, "turning modules off cannot leave an input grab behind")
 
         // Input must stay quick while the main thread is stuck
         var worst = 0.0
@@ -499,6 +930,10 @@ enum SelfTest {
         check(np.players.count == 1 && np.track.map(np.obeys) == true, "the simple way still works")
         feed("[]")
         check(np.players.isEmpty && np.track == nil, "nothing plays")
+        np.set([Track(title: "old", playing: true, id: 7), Track(title: "new", playing: true, id: 7)])
+        check(np.players.count == 1 && np.track?.title == "new", "two updates for one player give a single current row")
+        np.stop()
+        check(!np.able && !np.waiting && np.track == nil, "stopping music clears stale helper state")
         if NowPlaying.helper != nil {
             let live = NowPlaying.shared
             live.start()
@@ -525,6 +960,28 @@ enum SelfTest {
         want.notch = false; want.clipboard = false
         check(Permissions.missing(want, access: true, calendar: .ask, clipboard: .off, players: some) == 0, "parts that are switched off need nothing")
         check(Grant(Permissions.automation("app.snegir.nobody", ask: false)) == .closed, "a program that does not run cannot be asked about")
+        var prompts: [() -> Void] = []
+        let flow = Permissions { prompts.append($0) }
+        flow.live = false
+        flow.askCalendar()
+        flow.askCalendar()
+        check(flow.busy && prompts.count == 1, "a second press cannot launch a second calendar request")
+        flow.stopWaiting()
+        flow.askCalendar()
+        prompts.first?()
+        settle()
+        check(flow.busy && prompts.count == 2, "a cancelled response never clears a newer question")
+        prompts.last?()
+        settle()
+        check(!flow.busy && !flow.timedOut, "answering unlocks the permissions page")
+        let slow = Permissions(limit: 0.15) { prompts.append($0) }
+        slow.live = false
+        slow.askCalendar()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        check(!slow.busy && slow.timedOut, "an unanswered system dialog cannot lock the page")
+        prompts.last?()
+        settle()
+        check(!slow.busy && slow.timedOut, "a late answer does not continue a timed-out sequence")
 
         // Moving a window of our own through Accessibility
         let app = NSApplication.shared
@@ -558,9 +1015,9 @@ enum SelfTest {
         Run.intercept = nil
         Store.shared.s.showPad = true
 
-        // Sound and screen: write back what is already there
-        if let v = Audio.volume { Audio.volume = v; check(abs((Audio.volume ?? -1) - v) < 0.02, "volume") } else { print("  volume not adjustable on this output") }
-        if let b = Screen.brightness { Screen.brightness = b; check(abs((Screen.brightness ?? -1) - b) < 0.02, "brightness") }
+        // Reading is enough here. Writing the current volume would unmute a muted Mac.
+        if let v = Audio.volume { check((0...1).contains(v), "volume in range") } else { print("  volume not adjustable on this output") }
+        if let b = Screen.brightness { check((0...1).contains(b), "brightness in range") }
 
         // Settings survive a round trip, and files from older versions still open
         var s = Settings()
@@ -568,6 +1025,9 @@ enum SelfTest {
         let data = try! JSONEncoder().encode(s)
         check(Store.decode(data)?.layouts == s.layouts && Store.decode(data)?.hotkeys == s.hotkeys, "settings round trip")
         check(Store.decode(Data(#"{"gap":8}"#.utf8))?.gap == 8, "old settings")
+        check(Countdown.text(-0.9) == "0:00" && Countdown.text(-6) == "0:00", "media times never show negative seconds")
+        check(Countdown.text(.infinity) == "0:00" && Countdown.text(.nan) == "0:00", "invalid media times are safe")
+        check(Track(elapsed: -6, playing: false).elapsed(at: Date()) == 0, "a player's progress never goes below zero")
         check(Countdown.text(3661) == "1:01:01" && Countdown.text(59.2) == "1:00", "timer text")
 
         print("\(passed) passed, \(failed) failed")

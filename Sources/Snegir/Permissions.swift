@@ -44,12 +44,24 @@ final class Permissions: ObservableObject {
     @Published var players: [Player] = []
     @Published var calendar = Grant.ask
     @Published var clipboard = Grant.on
-    @Published private(set) var busy = false
+    @Published private(set) var waitingFor: String?
+    @Published private(set) var timedOut = false
+    var busy: Bool { waitingFor != nil }
     /// Pictures and tests show made-up states.
     var live = true
 
     private let queue = DispatchQueue(label: "app.snegir.permissions", qos: .userInitiated)
     private static let known = "playerGrants"
+    private var looking = false
+    private var question: DispatchWorkItem?
+    private var timeout: DispatchWorkItem?
+    private let limit: TimeInterval
+    private let calendarPrompt: (@escaping () -> Void) -> Void
+
+    init(limit: TimeInterval = 45, calendarPrompt: @escaping (@escaping () -> Void) -> Void = { Agenda.shared.ask(then: $0) }) {
+        self.limit = limit
+        self.calendarPrompt = calendarPrompt
+    }
 
     /// How many of the parts that are switched on still lack something. A player that was turned down is the person's choice.
     static func missing(_ s: Settings, access: Bool, calendar: Grant, clipboard: Grant, players: [Player]) -> Int {
@@ -60,14 +72,19 @@ final class Permissions: ObservableObject {
     // MARK: Looking
 
     func refresh() {
-        guard live, !busy else { return }
+        guard live else { return }
         let c = Grant(EKEventStore.authorizationStatus(for: .event)), b: Grant = Access.shared.clipboardNeedsAllowing ? .off : .on
         if calendar != c { calendar = c }
         if clipboard != b { clipboard = b }
+        guard !busy, !looking else { return }
+        looking = true
         let direct = NowPlaying.shared.able // then no player has to be asked by name
         queue.async {
             let all = direct ? [] : Self.look()
-            DispatchQueue.main.async { if self.live, self.players != all { self.players = all } }
+            DispatchQueue.main.async {
+                self.looking = false
+                if self.live, !self.busy, NowPlaying.shared.able == direct, self.players != all { self.players = all }
+            }
         }
     }
 
@@ -108,47 +125,89 @@ final class Permissions: ObservableObject {
 
     func ask(_ p: Player) {
         guard p.grant != .off else { Access.shared.openPane("com.apple.preference.security?Privacy_Automation"); return }
-        guard !busy else { return }
-        busy = true
-        queue.async {
-            Self.question(p.id)
-            self.done()
-        }
+        ask(calendar: false, players: [p])
+    }
+
+    func askCalendar() {
+        ask(calendar: true, players: [])
     }
 
     /// One question after another. System Settings comes last, because it covers everything else.
     func askAll() {
-        guard !busy else { return }
-        let s = Store.shared.s, ids = s.notch ? players.filter { $0.grant == .ask || $0.grant == .closed }.map(\.id) : [], board = s.clipboard && clipboard == .off
-        busy = true
-        let rest = {
-            self.queue.async {
-                for id in ids { Self.question(id) }
-                self.done { if !Access.shared.accessibility { Access.shared.fix() } else if board { Access.shared.openPane("com.apple.preference.security?Privacy_Pasteboard") } }
+        let s = Store.shared.s
+        let questions = s.notch ? players.filter { $0.grant == .ask || $0.grant == .closed } : []
+        ask(calendar: s.notch && s.calendar && calendar == .ask, players: questions) { [weak self] in
+            guard let self, self.live else { return }
+            // Resetting permission and restarting requires the explicit Fix button.
+            if !Access.shared.accessibility { Access.shared.ask() }
+            else if Store.shared.s.clipboard, self.clipboard == .off {
+                Access.shared.openPane("com.apple.preference.security?Privacy_Pasteboard")
             }
         }
-        if s.notch, s.calendar, calendar == .ask { Agenda.shared.ask(then: rest) } else { rest() }
     }
 
-    private func done(_ then: @escaping () -> Void = {}) {
-        DispatchQueue.main.async { self.busy = false; self.refresh(); then() }
+    /// The OS can keep its dialog open. An old answer must never continue a cancelled sequence.
+    func stopWaiting() {
+        question?.cancel(); question = nil
+        timeout?.cancel(); timeout = nil
+        waitingFor = nil
+        timedOut = false
+    }
+
+    private func ask(calendar: Bool, players: [Player], then: @escaping () -> Void = {}) {
+        guard !busy else { return }
+        timedOut = false
+        guard calendar || !players.isEmpty else { refresh(); then(); return }
+        let deadline = DispatchWorkItem { [weak self] in
+            self?.stopWaiting()
+            self?.timedOut = true
+            self?.refresh()
+        }
+        timeout = deadline
+        DispatchQueue.main.asyncAfter(deadline: .now() + limit, execute: deadline)
+        let done = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.timeout === deadline, !deadline.isCancelled else { return }
+                self.stopWaiting()
+                let remaining = calendar ? players : Array(players.dropFirst())
+                self.ask(calendar: false, players: remaining, then: then)
+            }
+        }
+        if calendar {
+            waitingFor = tr("Календарь")
+            calendarPrompt(done)
+        } else if let player = players.first {
+            waitingFor = player.name
+            let work = DispatchWorkItem {
+                Self.question(player.id, until: deadline)
+                done()
+            }
+            question = work
+            queue.async(execute: work)
+        }
     }
 
     /// macOS can only ask about a program that runs. One that is closed is started behind the other windows and closed again afterwards.
-    private static func question(_ id: String) {
+    private static func question(_ id: String, until deadline: DispatchWorkItem) {
+        guard !deadline.isCancelled else { return }
         var mine: NSRunningApplication?
-        if Grant(automation(id, ask: false)) == .closed {
+        if Grant(automation(id, ask: false)) == .closed, !deadline.isCancelled {
             guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return }
             let c = NSWorkspace.OpenConfiguration(), started = DispatchSemaphore(value: 0)
             c.activates = false
             c.hides = true
             c.addsToRecentItems = false
             NSWorkspace.shared.openApplication(at: url, configuration: c) { a, _ in mine = a; started.signal() }
-            _ = started.wait(timeout: .now() + 15)
-            for _ in 0..<75 where Grant(automation(id, ask: false)) == .closed { Thread.sleep(forTimeInterval: 0.2) }
+            guard started.wait(timeout: .now() + 15) == .success else { return }
+            for _ in 0..<75 {
+                guard !deadline.isCancelled, Grant(automation(id, ask: false)) == .closed else { break }
+                Thread.sleep(forTimeInterval: 0.2)
+            }
         }
-        _ = automation(id, ask: true)
-        remember(id)
+        if !deadline.isCancelled {
+            _ = automation(id, ask: true)
+            remember(id)
+        }
         if let mine, !mine.isActive { mine.terminate() } // unless the person has begun to use it
     }
 
@@ -156,88 +215,5 @@ final class Permissions: ObservableObject {
         NotchState.shared.close()
         Router.shared.page = .access
         AppDelegate.shared?.openSettings()
-    }
-}
-
-// MARK: - The page
-
-struct AccessPage: View {
-    @ObservedObject var access = Access.shared
-    @ObservedObject var all = Permissions.shared
-    @ObservedObject var store = Store.shared
-    @State private var sure = false
-    private let clock = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
-
-    private var missing: Int { Permissions.missing(store.s, access: access.accessibility, calendar: all.calendar, clipboard: all.clipboard, players: all.players) }
-
-    var body: some View {
-        summary
-        Card(title: tr("Без этого не работает")) {
-            row("accessibility", tr("Универсальный доступ"),
-                access.outdated ? tr("Переключатель может выглядеть включённым, но он от прошлой версии. Снегирь уберёт старую запись и перезапустится, останется включить новую.") : tr("Клавиша трекпада, окна, кнопки плеера, уведомления в чёлке и вставка из буфера."),
-                access.accessibility ? .on : .off, access.outdated ? tr("Починить") : tr("Открыть настройки")) { access.fix() }
-        }
-        Card(title: tr("По желанию")) {
-            ForEach(all.players) { p in
-                row(nil, p.name, p.grant == .closed ? tr("Кнопки в чёлке, когда последней играла другая программа. Сейчас закрыта: Снегирь запустит её на время вопроса и закроет.") : tr("Кнопки в чёлке, когда последней играла другая программа."),
-                    p.grant, p.grant == .off ? tr("Открыть настройки") : tr("Разрешить"), app: p.id) { all.ask(p) }
-                Divider()
-            }
-            row("calendar", tr("Календарь"), tr("Ближайшие встречи в чёлке. Снегирь только читает календарь."), all.calendar, all.calendar == .off ? tr("Открыть настройки") : tr("Разрешить")) {
-                Agenda.shared.ask { all.refresh() }
-            }
-            Divider()
-            row("list.clipboard", tr("Буфер обмена"), tr("История буфера. Выбери «Разрешить», чтобы macOS не спрашивала при каждом копировании."), all.clipboard, tr("Открыть настройки")) {
-                access.openPane("com.apple.preference.security?Privacy_Pasteboard")
-            }
-        }
-        Card {
-            Row(title: tr("Включено, но не работает?"), note: tr("macOS привязывает разрешения к одной сборке, и после обновления они могут застрять. Снегирь удалит свои старые записи и перезапустится, а ты выдашь их заново.")) {
-                Button(tr("Сбросить…")) { sure = true }
-            }
-        }
-        .confirmationDialog(tr("Сбросить все разрешения Снегиря?"), isPresented: $sure) {
-            Button(tr("Сбросить и перезапустить")) { access.repair(all: true) }
-            Button(tr("Отмена"), role: .cancel) {}
-        } message: { Text(tr("Настройки, заметки и история останутся. Другие программы это не затронет.")) }
-        Text(tr("Больше ничего не нужно: ни записи экрана, ни камеры, ни микрофона.")).font(.system(size: 12)).foregroundStyle(.secondary)
-            .onAppear { all.refresh() }
-            .onReceive(clock) { _ in all.refresh() }
-    }
-
-    private var summary: some View {
-        let ready = missing == 0
-        return HStack(spacing: 14) {
-            Image(systemName: ready ? "checkmark.shield.fill" : "hand.raised.fill").font(.system(size: 24))
-            VStack(alignment: .leading, spacing: 3) {
-                Text(ready ? tr("Всё готово") : tr("Осталось разрешить: \(missing)")).font(.system(size: 14, weight: .semibold))
-                Text(ready ? tr("У включённых разделов есть всё, что им нужно.") : tr("Снегирь спросит по очереди. Универсальный доступ включаешь ты сам в Системных настройках.")).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer()
-            if !ready {
-                Button(all.busy ? tr("Жду ответа…") : tr("Выдать по очереди")) { all.askAll() }.buttonStyle(.plain).disabled(all.busy)
-                    .padding(.horizontal, 14).frame(height: 32).background(Capsule().fill(Look.onAccent)).foregroundStyle(Look.accent).font(.system(size: 13, weight: .semibold))
-            }
-        }
-        .padding(16).foregroundStyle(ready ? Color.primary : Look.onAccent)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(ready ? Color.primary.opacity(0.06) : Look.accent))
-    }
-
-    private func row(_ icon: String?, _ title: String, _ note: String, _ g: Grant, _ button: String, app: String? = nil, _ act: @escaping () -> Void) -> some View {
-        HStack(spacing: 14) {
-            Group {
-                if let app, let u = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app) { Image(nsImage: NSWorkspace.shared.icon(forFile: u.path)).resizable() }
-                else { Image(systemName: icon ?? "app").font(.system(size: 17, weight: .medium)) }
-            }
-            .frame(width: 30, height: 30)
-            Row(title: title, note: note) {
-                if g == .on {
-                    Label(tr("Есть"), systemImage: "checkmark.circle.fill").font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
-                } else {
-                    Button(button, action: act).disabled(all.busy)
-                }
-            }
-        }
-        .accessibilityElement(children: .contain)
     }
 }

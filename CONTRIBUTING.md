@@ -15,7 +15,7 @@ There is no code to change, the app finds the file by itself.
 
 ```bash
 swift build -c release
-.build/release/Snegir --selftest   # logic, about 15 seconds
+.build/release/Snegir --selftest   # runs in a temporary profile
 ./build.sh && open Snegir.app      # the real app
 ```
 
@@ -33,18 +33,21 @@ Please keep in mind:
 
 | File | What |
 |---|---|
-| `Pad.swift`, `Gesture.swift` | Trackpad remote, input thread, shape recognition |
+| `Pad.swift`, `PadView.swift`, `InputTap.swift`, `Gesture.swift` | Trackpad remote, overlay, input thread and shape recognition |
 | `Haptic.swift` | Taps of the trackpad under the finger |
-| `Notch.swift`, `Notices.swift`, `Live.swift` | Notch, shelf and AirDrop, notifications, music and timer |
+| `Notch.swift`, `NotchView.swift`, `NotchTabs.swift` | Notch interactions, layout, timer controls, shelf, AirDrop, notes and recent copies |
+| `NowPlaying.swift`, `NotchPlayer.swift`, `Live.swift` | Player updates and controls, agenda view, countdown and battery |
+| `Notices.swift`, `NoticeWatcher.swift` | Notification cards, history and interaction with Notification Centre |
 | `Agenda.swift` | Meetings from the calendar |
 | `Side.swift`, `LevelKeys.swift` | Volume and brightness bar |
 | `Windows.swift` | Snapping and dragging |
-| `Clipboard.swift` | History and transforms |
+| `Clipboard.swift`, `ClipPanel.swift`, `ClipView.swift` | Clipboard storage, transforms, shortcuts and previews |
+| `ScreenshotCopy.swift` | Copy a newly saved full-screen screenshot after ⌘⇧3 |
 | `Reading.swift` | Words in copied pictures |
 | `Journal.swift` | The developer's journal: load, times of functions, and the place of every freeze |
 | `Model.swift`, `Actions.swift` | Settings and what actions do |
-| `SettingsView.swift` | Settings window |
-| `Permissions.swift` | What macOS has to allow, asking for it and repairing it |
+| `SettingsView.swift`, `TrackpadSettings.swift`, `ModuleSettings.swift` | Settings window, controls and module pages |
+| `Access.swift`, `Permissions.swift`, `AccessPage.swift` | What macOS has to allow, asking for it and repairing it |
 | `Language.swift`, `Languages/` | Translations |
 | `SelfTest.swift` | Tests, screenshots, benchmarks |
 

@@ -94,6 +94,7 @@ enum Sys: String, Codable, CaseIterable {
 }
 
 struct KeyCombo: Codable, Hashable {
+    static let history = KeyCombo(key: kVK_ANSI_V, command: true, control: true)
     var key: Int
     var command = false, option = false, control = false, shift = false
 
@@ -274,6 +275,7 @@ enum Trigger: String, Codable, CaseIterable {
 
 struct Settings: Codable {
     var pad = true, notch = true, windows = true, clipboard = true
+    var needsInput: Bool { pad || windows || (clipboard && (doubleCommand || copyScreenshots)) || levelKeys }
     var glass = true
     var language = "auto"
     var levelKeys = true
@@ -299,6 +301,7 @@ struct Settings: Codable {
     var hotkeys: [Snap: KeyCombo] = Snap.defaultHotkeys
 
     var doubleCommand = true
+    var copyScreenshots = true
     var historyLimit = 200
     var readImages = true
 }
@@ -310,6 +313,8 @@ final class Store: ObservableObject {
     var onChange: (() -> Void)?
 
     static let folder: URL = {
+        // Demo screens and tests both write settings, clipboard history and journals.
+        if let temporary = TemporaryProfile.current { return temporary }
         let base = ProcessInfo.processInfo.environment["SNEGIR_HOME"].map { URL(fileURLWithPath: $0) }
             ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Snegir")
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])

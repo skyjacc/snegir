@@ -13,7 +13,18 @@ final class Journal {
 
     struct Count { var times = 0, failed = 0, total = 0.0, worst = 0.0 }
     struct Freeze { var date: Date, seconds: Double, ours: Bool, place: String }
-    struct Sums { var since = Date(), counts: [String: Count] = [:], freezes: [Freeze] = [] }
+    struct Sums {
+        var since = Date(), counts: [String: Count] = [:]
+        private(set) var freezes: [Freeze] = []
+        private(set) var freezeCount = 0, ownFreezeCount = 0
+
+        mutating func record(_ freeze: Freeze) {
+            freezeCount += 1
+            if freeze.ours { ownFreezeCount += 1 }
+            freezes.append(freeze)
+            if freezes.count > 100 { freezes.removeFirst() }
+        }
+    }
 
     /// The main thread is asked this often, and it is a freeze when no answer comes for this long.
     static let pause = 0.25, patience = 0.2
@@ -39,6 +50,7 @@ final class Journal {
     /// Call it on the main thread: that is the one to be watched.
     private func start() {
         Self.sums.withLock { $0 = Sums() }
+        Self.latest.withLock { $0 = ("", 0) }
         Self.on.withLock { $0 = true }
         let unfinished = queue.sync { () -> Bool in open(Date()); return Self.last(of: day).map { !$0.contains(" stop ") } ?? false }
         let i = ProcessInfo.processInfo, v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
@@ -55,6 +67,7 @@ final class Journal {
 
     func stop() {
         guard Self.running else { return }
+        watcher?.cancel()
         Self.note("stop", "")
         Self.on.withLock { $0 = false }
         Health.listen(false, for: .journal)
@@ -150,31 +163,43 @@ final class Journal {
     private func watch(_ main: mach_port_t, _ low: UInt, _ top: UInt) {
         func up() -> Double { Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e9 } // does not count sleep
         var worst = 0.0, last = up(), cpu = Health.cpuSeconds(), turns = 0
-        while Self.running, Thread.current === watcher {
+        while Self.running, !Thread.current.isCancelled {
             let asked = up(), worked = Self.work(main), answer = DispatchSemaphore(value: 0)
             DispatchQueue.main.async { answer.signal() }
             var found: [[UInt]] = []
+            var context = ""
             var wait = Self.patience
             while answer.wait(timeout: .now() + wait) == .timedOut {
+                guard !Thread.current.isCancelled else { return }
+                if found.isEmpty { context = Self.after() }
                 if found.count < 40 { found.append(Self.stack(main, low, top)) }
                 if found.count == 40 { Self.note("freeze", "still going on after \(Self.ms(up() - asked)): \(Self.place(found).text)"); found.append([]) }
                 wait = 0.1
                 guard Self.running else { return }
             }
+            guard !Thread.current.isCancelled else { return }
             let took = up() - asked
             worst = max(worst, took)
             if !found.isEmpty {
-                let p = Self.place(found), busy = Self.work(main) - worked
+                // Symbolication can take seconds. Record CPU use and the triggering step
+                // before that work can change the result.
+                let busy = Self.work(main) - worked, p = Self.place(found)
                 // Hard at work or with our own function on the stack it is our doing. Otherwise something kept us waiting.
-                let ours = p.ours || busy > took * 0.4, text = "\(p.text), worked \(Self.ms(busy)) of it\(Self.after())"
-                Self.sums.withLock { $0.freezes = ($0.freezes + [Freeze(date: Date(), seconds: took, ours: ours, place: text)]).suffix(100) }
+                let ours = p.ours || busy > took * 0.4, text = "\(p.text), worked \(Self.ms(busy)) of it\(context)"
+                // Resolving a stack can outlive this session. Do not add it to a new one.
+                let freeze = Freeze(date: Date(), seconds: took, ours: ours, place: text)
+                guard Self.sums.withLock({ sums -> Bool in
+                    guard !Thread.current.isCancelled else { return false }
+                    sums.record(freeze)
+                    return true
+                }) else { return }
                 Self.note("freeze", "\(Self.ms(took)), \(ours ? "ours" : "the Mac gave no time"): \(text)")
             }
             turns += 1
             if turns % 40 == 0 {
                 let t = up(), c = Health.cpuSeconds()
                 Self.note("load", Self.load(cpu: (c - cpu) / max(0.01, t - last) * 100, main: worst))
-                if turns % 1200 == 0 { Self.table().forEach { Self.note("sum", $0) } }
+                if turns % 1200 == 0 { Self.table(Self.now).forEach { Self.note("sum", $0) } }
                 worst = 0; last = t; cpu = c
             }
             Thread.sleep(forTimeInterval: Self.pause)
@@ -192,8 +217,8 @@ final class Journal {
     }
 
     /// One line for everything that was counted, the slowest first.
-    static func table() -> [String] {
-        now.counts.sorted { $0.value.worst > $1.value.worst }.map { k, c in
+    static func table(_ session: Sums) -> [String] {
+        session.counts.sorted { $0.value.worst > $1.value.worst }.map { k, c in
             "\(k): \(c.times) times, usually \(ms(c.total / Double(c.times))), worst \(ms(c.worst))\(c.failed > 0 ? ", failed \(c.failed)" : "")"
         }
     }

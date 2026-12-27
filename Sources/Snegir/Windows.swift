@@ -268,7 +268,7 @@ final class WindowDrag {
     private let preview = SnapPreview()
 
     func down(_ p: CGPoint, right: Bool, grab: Bool) {
-        end()
+        cancel()
         if SideBar.underMouse { return }
         start = p
         if grab {
@@ -309,10 +309,11 @@ final class WindowDrag {
             let before = startFrame
             // Let the program finish its own drag first.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                guard Store.shared.s.windows, Store.shared.s.dragSnap else { return }
                 Journal.time("window.snap") { WindowMover.apply(target.snap, to: window, on: target.screen, before: before) }
             }
         }
-        end()
+        cancel()
     }
 
     private func watch(from origin: CGPoint, to p: CGPoint) {
@@ -342,7 +343,8 @@ final class WindowDrag {
         target = (snap, screen)
     }
 
-    private func end() {
+    func cancel() {
+        guard mode != nil || target != nil else { return }
         mode = nil; window = nil; startFrame = .zero; looked = false; moving = false; target = nil
         preview.hide()
     }
@@ -379,36 +381,92 @@ final class SnapPreview {
 }
 
 /// Global shortcuts. These work without the Accessibility permission.
-final class Hotkeys {
+final class Hotkeys: ObservableObject {
     static let shared = Hotkeys()
-    private var refs: [EventHotKeyRef?] = []
-    private var actions: [UInt32: () -> Void] = [:]
-    private var installed = false
-    private(set) var failed: [KeyCombo] = []
+    typealias Reserve = (KeyCombo, UInt32) -> (() -> Void)?
+    private let reserve: Reserve
+    init(reserve: @escaping Reserve = Hotkeys.system) { self.reserve = reserve }
+
+    private static func system(_ combo: KeyCombo, _ number: UInt32) -> (() -> Void)? {
+        guard let code = CGKeyCode(exactly: combo.key), handler else { return nil }
+        var ref: EventHotKeyRef?
+        let id = EventHotKeyID(signature: 0x534E_4547, id: number)
+        guard RegisterEventHotKey(UInt32(code), combo.carbon, id, GetApplicationEventTarget(), 0, &ref) == noErr,
+              let ref else { return nil }
+        return { UnregisterEventHotKey(ref) }
+    }
+
+    private static let handler: Bool = {
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        return InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+            var id = EventHotKeyID()
+            guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
+                                    MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr,
+                  id.signature == 0x534E_4547 else { return OSStatus(eventNotHandledErr) }
+            Hotkeys.shared.trigger(id.id)
+            return noErr
+        }, 1, &spec, nil, nil) == noErr
+    }()
+
+    private struct Binding {
+        var combo: KeyCombo
+        var run: () -> Void
+        var id: UInt32 = 0
+        var release: (() -> Void)?
+    }
+    private var bindings: [Binding] = []
+    private var serial: UInt32 = 0
+    @Published private(set) var failed: [KeyCombo] = []
+    @Published private(set) var historyUnavailable = false
+    @Published private(set) var recording: UUID?
 
     func set(_ list: [(KeyCombo, () -> Void)]) {
-        if !installed {
-            installed = true
-            var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-            InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
-                var id = EventHotKeyID()
-                GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
-                                  MemoryLayout<EventHotKeyID>.size, nil, &id)
-                Hotkeys.shared.actions[id.id]?()
-                return noErr
-            }, 1, &spec, nil, nil)
+        if bindings.map(\.combo) == list.map(\.0) {
+            for i in list.indices { bindings[i].run = list[i].1 }
+        } else {
+            releaseAll()
+            bindings = list.map { Binding(combo: $0.0, run: $0.1) }
         }
-        refs.forEach { if let r = $0 { UnregisterEventHotKey(r) } }
-        refs = []; actions = [:]; failed = []
-        for (i, item) in list.enumerated() {
-            var ref: EventHotKeyRef?
-            let id = EventHotKeyID(signature: 0x534E_4547, id: UInt32(i + 1))
-            if RegisterEventHotKey(UInt32(item.0.key), item.0.carbon, id, GetApplicationEventTarget(), 0, &ref) == noErr {
-                refs.append(ref)
-                actions[id.id] = item.1
-            } else {
-                failed.append(item.0)
-            }
+        retry()
+    }
+
+    /// Another app may have quit since our first attempt. A note autosave or a
+    /// retry must never unregister shortcuts that already work.
+    func retry() {
+        guard recording == nil else { return }
+        for i in bindings.indices where bindings[i].release == nil {
+            serial &+= 1
+            bindings[i].id = serial
+            let release = reserve(bindings[i].combo, serial)
+            bindings[i].release = release
         }
+        let conflicts = bindings.filter { $0.release == nil }.map(\.combo)
+        if failed != conflicts { failed = conflicts }
+        // The history binding always precedes the user-defined window bindings.
+        let unavailable = bindings.first?.combo == .history && bindings.first?.release == nil
+        if historyUnavailable != unavailable { historyUnavailable = unavailable }
+    }
+
+    func trigger(_ id: UInt32) {
+        // Do not dispatch an old Carbon event to a new action in the same position.
+        bindings.first(where: { $0.id == id && $0.release != nil })?.run()
+    }
+
+    private func releaseAll() {
+        for i in bindings.indices {
+            bindings[i].release?()
+            bindings[i].release = nil
+        }
+    }
+
+    func beginRecording(_ owner: UUID) {
+        if recording == nil { releaseAll() }
+        recording = owner
+    }
+
+    func endRecording(_ owner: UUID? = nil) {
+        guard let current = recording, owner == nil || owner == current else { return }
+        recording = nil
+        retry()
     }
 }

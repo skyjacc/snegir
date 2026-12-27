@@ -86,14 +86,13 @@ final class Health: NSObject, ObservableObject {
             tr("Очередь задач Mac: \(Self.number(now.load)) на \(cores) ядер"),
             tr("Нагрев: \(heat)"),
             tr("Универсальный доступ: \(yes), стекло: \(glass)"),
-        ].joined(separator: "\n") + Self.journal()
+        ].joined(separator: "\n") + (Journal.running ? Self.journal(Journal.now) : "")
     }
 
     /// The journal's part is for whoever reads the code, so it is English like the file itself.
-    private static func journal() -> String {
-        guard Journal.running else { return "" }
-        let j = Journal.now, f = j.freezes.suffix(12).map { "\($0.date.formatted(date: .omitted, time: .standard)) freeze \(Journal.ms($0.seconds)): \($0.place)" }
-        return "\n\n" + (["journal since \(j.since.formatted(date: .omitted, time: .standard)), freezes: \(j.freezes.count)"] + f + Journal.table()).joined(separator: "\n")
+    static func journal(_ j: Journal.Sums) -> String {
+        let f = j.freezes.suffix(12).map { "\($0.date.formatted(date: .omitted, time: .standard)) freeze \(Journal.ms($0.seconds)): \($0.place)" }
+        return "\n\n" + (["journal since \(j.since.formatted(date: .omitted, time: .standard)), freezes: \(j.freezeCount)"] + f + Journal.table(j)).joined(separator: "\n")
     }
 
     var heat: String {

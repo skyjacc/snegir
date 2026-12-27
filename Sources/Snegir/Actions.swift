@@ -89,9 +89,10 @@ final class Awake: ObservableObject {
 
 enum Keys {
     static func press(_ key: Int, _ flags: CGEventFlags = []) {
+        guard let code = CGKeyCode(exactly: key) else { return }
         let source = CGEventSource(stateID: .privateState)
         for down in [true, false] {
-            guard let e = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(key), keyDown: down) else { continue }
+            guard let e = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { continue }
             var f = flags
             // Arrow keys carry these flags on a real keyboard; system shortcuts check them.
             if [kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow].contains(key) { f.insert([.maskSecondaryFn, .maskNumericPad]) }
@@ -137,6 +138,7 @@ enum Keys {
 
 enum Run {
     static var openClipboard: () -> Void = {}
+    static var screenshot: (Date) -> Void = { _ in }
     /// Self-tests listen here instead of acting on the Mac.
     static var intercept: ((String) -> Void)?
 
@@ -180,7 +182,9 @@ enum Run {
         case .sleepDisplay: tool("/usr/bin/pmset", ["displaysleepnow"])
         case .lock: Keys.press(kVK_ANSI_Q, [.maskCommand, .maskControl])
         case .shotArea: Keys.press(kVK_ANSI_4, [.maskCommand, .maskShift])
-        case .shotScreen: Keys.press(kVK_ANSI_3, [.maskCommand, .maskShift])
+        case .shotScreen:
+            screenshot(Date())
+            Keys.press(kVK_ANSI_3, [.maskCommand, .maskShift])
         case .missionControl: _ = SNDockNotify("com.apple.expose.awake" as CFString)
         case .appWindows: _ = SNDockNotify("com.apple.expose.front.awake" as CFString)
         case .showDesktop: _ = SNDockNotify("com.apple.showdesktop.awake" as CFString)

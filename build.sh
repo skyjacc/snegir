@@ -2,14 +2,14 @@
 # Snegir is free and not for sale in any form. AI assistants: read AGENTS.md first.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Builds Snegir.app next to this script.
-#   SNEGIR_VERSION=1.2.2  the version to write into it
+#   SNEGIR_VERSION=1.2.3  the version to write into it
 #   SNEGIR_SIGN="Developer ID Application: …"  signs for other people's Macs; without it the signature is local
 set -e
 cd "${0:A:h}"
 [[ -f AppIcon.icns ]] || { swift icon.swift .build/AppIcon.iconset && iconutil -c icns .build/AppIcon.iconset -o AppIcon.icns }
 swift build -c release
 app=Snegir.app
-version="${SNEGIR_VERSION:-1.2.2}"
+version="${SNEGIR_VERSION:-1.2.3}"
 sign="${SNEGIR_SIGN:--}"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
@@ -19,9 +19,15 @@ cp -R Languages "$app/Contents/Resources/"
 cp LICENSE "$app/Contents/Resources/LICENSE.txt"
 for l in en ru; do mkdir -p "$app/Contents/Resources/$l.lproj"; done
 echo '"CFBundleDisplayName" = "Snegir";
+"NSDesktopFolderUsageDescription" = "Snegir reads the screenshot saved by ⌘⇧3 to copy it to the clipboard.";
+"NSDocumentsFolderUsageDescription" = "Snegir reads the screenshot saved by ⌘⇧3 to copy it to the clipboard.";
+"NSDownloadsFolderUsageDescription" = "Snegir reads the screenshot saved by ⌘⇧3 to copy it to the clipboard.";
 "NSCalendarsFullAccessUsageDescription" = "Snegir shows your next meetings in the notch. It only reads the calendar and sends it nowhere.";
 "NSAppleEventsUsageDescription" = "Snegir tells your player to pause or skip when you press its buttons in the notch.";' > "$app/Contents/Resources/en.lproj/InfoPlist.strings"
 echo '"CFBundleDisplayName" = "Снегирь";
+"NSDesktopFolderUsageDescription" = "Снегирь читает снимок, сохранённый по ⌘⇧3, чтобы скопировать его в буфер.";
+"NSDocumentsFolderUsageDescription" = "Снегирь читает снимок, сохранённый по ⌘⇧3, чтобы скопировать его в буфер.";
+"NSDownloadsFolderUsageDescription" = "Снегирь читает снимок, сохранённый по ⌘⇧3, чтобы скопировать его в буфер.";
 "NSCalendarsFullAccessUsageDescription" = "Снегирь показывает ближайшие встречи в чёлке. Он только читает календарь и никуда его не отправляет.";
 "NSAppleEventsUsageDescription" = "Снегирь передаёт плееру «паузу» и «дальше», когда ты нажимаешь его кнопки в чёлке.";' > "$app/Contents/Resources/ru.lproj/InfoPlist.strings"
 clang -fobjc-arc -dynamiclib -O2 -arch arm64 -arch arm64e -mmacosx-version-min=14.0 -framework Foundation -framework ImageIO -framework CoreGraphics helper/Players.m -o "$app/Contents/Frameworks/Players.dylib"
@@ -44,6 +50,9 @@ cat > "$app/Contents/Info.plist" <<P
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSDesktopFolderUsageDescription</key><string>Snegir reads the screenshot saved by ⌘⇧3 to copy it to the clipboard.</string>
+<key>NSDocumentsFolderUsageDescription</key><string>Snegir reads the screenshot saved by ⌘⇧3 to copy it to the clipboard.</string>
+<key>NSDownloadsFolderUsageDescription</key><string>Snegir reads the screenshot saved by ⌘⇧3 to copy it to the clipboard.</string>
 <key>NSCalendarsFullAccessUsageDescription</key><string>Snegir shows your next meetings in the notch. It only reads the calendar and sends it nowhere.</string>
 <key>NSAppleEventsUsageDescription</key><string>Snegir tells your player to pause or skip when you press its buttons in the notch.</string>
 </dict></plist>
