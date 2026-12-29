@@ -4,6 +4,7 @@
 import AppKit
 import Carbon.HIToolbox
 import EventKit
+import CryptoKit
 import SwiftUI
 
 /// Test and preview commands run in a separate process with a private, disposable profile.
@@ -23,6 +24,7 @@ enum TemporaryProfile {
         guard Store.folder == folder else { print("FAIL storage is not isolated"); return false }
         defer {
             ClipStore.shared.finish()
+            if ClipStore.shared.board.name != .general { ClipStore.shared.board.releaseGlobally() }
             Journal.shared.stop()
         }
         return body()
@@ -30,6 +32,97 @@ enum TemporaryProfile {
 }
 
 enum SelfTest {
+
+    /// Synthetic releases only. This command never reads a signing key,
+    /// talks to GitHub, mounts a disk image or replaces an installed app.
+    private static func updateTests(_ check: (Bool, String) -> Void) throws {
+        let one = ReleaseVersion("1.2.9")!, next = ReleaseVersion("1.2.10")!
+        check(next > one && next < ReleaseVersion("1.10.0")! && next < ReleaseVersion("2.0.0")!, "numeric release ordering")
+        check(["", "1", "1.2", "1..2", "1.2.3.4", "1.2.3-beta", "01.2.3", "1.2.3\n", "1.2.３", "1.-2.3", "1.2.3/other", "1.2.1000000000"].allSatisfy { ReleaseVersion($0) == nil }, "only stable version numbers")
+        let now = Date(timeIntervalSince1970: 1_789_000_000)
+        func delay(_ age: TimeInterval) -> Double { UpdateSchedule.remaining(from: now.addingTimeInterval(-age), now: now) }
+        check(delay(0) == 86400 && delay(86399) == 1 && delay(86400) == 0 && delay(90300) == 0, "24 hours between background checks")
+        check(delay(-300) == 0 && UpdateSchedule.remaining(from: nil, now: now) == 0, "first launch and clock changes")
+        let legacy = Store.decode(Data(#"{"notes":"keep\nthis","shelf":["/tmp/test"],"copyScreenshots":false,"historyLimit":100}"#.utf8))
+        check(legacy?.automaticUpdates == true, "update setting migrates")
+        check(legacy?.notes == "keep\nthis" && legacy?.shelf == ["/tmp/test"] && legacy?.copyScreenshots == false &&
+              legacy?.historyLimit == 100, "update setting keeps older notes, shelf and clipboard preferences")
+        var settings = Settings()
+        settings.automaticUpdates = false
+        check(Store.decode(try JSONEncoder().encode(settings))?.automaticUpdates == false, "update opt-out survives restart")
+        check(Access.hasAppControls(.init(majorVersion: 27, minorVersion: 3, patchVersion: 1))
+              && Access.hasAppControls(.init(majorVersion: 28, minorVersion: 0, patchVersion: 0))
+              && !Access.hasAppControls(.init(majorVersion: 27, minorVersion: 2, patchVersion: 9))
+              && !Access.hasAppControls(.init(majorVersion: 26, minorVersion: 6, patchVersion: 0)), "app controls begin at 27.3")
+        let noAccess = ControlAccess(system: false, any: false, posts: false)
+        let selectedOnly = ControlAccess(system: false, any: true, posts: true)
+        let systemOnly = ControlAccess(system: true, any: true, posts: false)
+        let systemAndPaste = ControlAccess(system: true, any: true, posts: true)
+        check(noAccess.scope == .unconfirmed && !noAccess.canPaste, "no trust does not imply global control")
+        check(selectedOnly.scope == .selected && !selectedOnly.canPaste, "per-app trust cannot enable global shortcuts or paste")
+        check(systemOnly.scope == .system && !systemOnly.canPaste, "paste needs event posting access")
+        check(systemAndPaste.canPaste && systemAndPaste.allows("com.apple.notificationcenterui"), "global access and event posting")
+        let health = Health()
+        health.record(.init(fps: 59, missed: 1, cpu: 13, memory: 45, delay: 2, load: 215), delay: 4)
+        check(health.worstCPU == 13 && health.missed == 1 && health.worstDelay == 4 && health.seconds == 1 && health.work == [13], "first diagnostics sample counts")
+        for _ in 0..<68 { health.record(.init(fps: 60, cpu: 2), delay: nil) }
+        check(health.worstCPU == 13 && health.frames.count == 60 && health.work.count == 60, "peaks outlive the graph")
+        check(AppLocation.needsSetup(URL(fileURLWithPath: "/Volumes/Snegir/Snegir.app"))
+              && AppLocation.needsSetup(URL(fileURLWithPath: "/private/var/tmp/AppTranslocation/id/d/Snegir.app"))
+              && !AppLocation.needsSetup(URL(fileURLWithPath: "/tmp/project/Snegir.app")), "mounted and translocated apps enter setup")
+        check(!AppLocation.installed(URL(fileURLWithPath: "/tmp/Applications/Snegir.app")) &&
+              !AppLocation.installed(URL(fileURLWithPath: "/Applications/Other.app")), "no automatic replacement of other paths")
+        check(UpdateTransfer.allowed(UpdateFeed.latest) && UpdateTransfer.allowed(URL(string: "https://release-assets.githubusercontent.com/test")), "GitHub release redirects")
+        let bad = ["file:///Applications", "http://github.com/", "https://github.com:8081/", "https://user@github.com/",
+                   "https://github.com.example.com/", "https://attacker.invalid/", "https://github.com/#path"]
+        check(bad.allSatisfy { !UpdateTransfer.allowed(URL(string: $0)) }, "reject untrusted redirect hosts and schemes")
+
+        let signer = P256.Signing.PrivateKey()
+        let publicKey = signer.publicKey.x963Representation
+        let bytes = Data("test image".utf8)
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        func envelope(_ overrides: [String: Any] = [:], corrupt: Bool = false) throws -> Data {
+            var fields: [String: Any] = ["format": 1, "bundle": "app.snegir.mac", "version": next.description,
+                                         "bytes": bytes.count, "sha256": digest]
+            fields.merge(overrides) { $1 }
+            var data = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
+            let signature = try signer.signature(for: data).derRepresentation
+            if corrupt { data.append(32) }
+            return try JSONSerialization.data(withJSONObject: ["signature": signature.base64EncodedString(), "payload": data.base64EncodedString()])
+        }
+        let raw = try envelope()
+        let files = ReleaseFiles(version: next, imageBytes: bytes.count, manifestBytes: raw.count)
+        func release(_ tag: String = "v1.2.10", image: String? = nil, draft: Bool = false, beta: Bool = false,
+                     count: Int? = nil, missing: Bool = false, duplicate: Bool = false) throws -> Data {
+            let app: [String: Any] = ["name": "Snegir.dmg", "size": count ?? bytes.count, "browser_download_url": image ?? files.imageURL.absoluteString]
+            let metadata: [String: Any] = ["name": "Snegir.update.json", "size": raw.count, "browser_download_url": files.manifestURL.absoluteString]
+            let assets = missing ? [app] : duplicate ? [app, metadata, app] : [app, metadata]
+            return try JSONSerialization.data(withJSONObject: ["tag_name": tag, "draft": draft, "prerelease": beta, "assets": assets])
+        }
+        let good = try release()
+        check(try UpdateFeed.newer(good, than: one)?.version == next, "recognize a newer release")
+        check(try UpdateFeed.newer(good, than: next) == nil && UpdateFeed.newer(release("v1.2.3", missing: true), than: one) == nil, "old releases need no manifest")
+        for input in try [release(draft: true), release(beta: true), release(image: "https://example.org/update"),
+                          release(count: 0), release(count: UpdateFeed.imageLimit + 1), release(missing: true),
+                          release(duplicate: true), release("1.2.10"), release("v1.2.10-beta"), Data()] {
+            do { _ = try UpdateFeed.newer(input, than: one); check(false, "unsafe release") }
+            catch { check(true, "invalid release rejected") }
+        }
+        let offer = try UpdateFeed.verify(raw, files: files, current: one, key: publicKey)
+        try offer.verify(bytes)
+        let cache = try JSONEncoder().encode(SavedOffer(offer))
+        let saved = try JSONDecoder().decode(SavedOffer.self, from: cache)
+        check(try saved.restore(current: one, key: publicKey).files.version == next, "restore only verified offers")
+        check((try? saved.restore(current: next, key: publicKey)) == nil, "no replay once installed")
+        check((try? saved.restore(current: one, key: P256.Signing.PrivateKey().publicKey.x963Representation)) == nil, "reject an unknown signing key")
+        check((try? offer.verify(Data("test imagE".utf8))) == nil && (try? offer.verify(Data())) == nil, "changed or truncated image rejected before mount")
+        for data in try [envelope(["bundle": "app.other"]), envelope(["version": "2.0.0"]), envelope(["format": 2]),
+                         envelope(["bytes": 1]), envelope(["sha256": String(repeating: "x", count: 64)]),
+                         envelope(corrupt: true), Data("{}".utf8)] {
+            let f = ReleaseFiles(version: next, imageBytes: bytes.count, manifestBytes: data.count)
+            check((try? UpdateFeed.verify(data, files: f, current: one, key: publicKey)) == nil, "reject mismatched or forged metadata")
+        }
+    }
 
     /// Holds up the main thread on purpose.
     private static var stalled = 0
@@ -46,6 +139,8 @@ enum SelfTest {
             let deadline = Date().addingTimeInterval(timeout)
             while !condition(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.025)) }
         }
+
+        do { try updateTests(check) } catch { check(false, "update fixture: \(error)") }
 
         // Languages
         Language.use("ru")
@@ -133,11 +228,12 @@ enum SelfTest {
         }
         let snapKey = Snap.defaultHotkeys[.left]!
         let bindings: [(KeyCombo, () -> Void)] = [(.history, {}), (snapKey, {})]
+        check(!keys.historyRegistered, "a shortcut is not advertised before registration")
         keys.set(bindings)
-        check(keys.historyUnavailable && keys.failed == [.history], "a busy history shortcut is reported")
+        check(!keys.historyRegistered && keys.historyUnavailable && keys.failed == [.history], "a busy history shortcut is reported")
         conflict = false
         keys.set(bindings)
-        check(keys.failed.isEmpty && attempts == [.history, snapKey, .history] && released.isEmpty, "the history shortcut recovers without releasing active window bindings")
+        check(keys.historyRegistered && keys.failed.isEmpty && attempts == [.history, snapKey, .history] && released.isEmpty, "the history shortcut recovers without releasing active window bindings")
         keys.set(bindings)
         check(attempts.count == 3 && released.isEmpty, "unrelated preferences leave successful shortcuts alone")
         keys.set([])
@@ -151,12 +247,12 @@ enum SelfTest {
         keys.beginRecording(secondRecorder)
         keys.set([(.history, { fired += 2 })])
         keys.endRecording(firstRecorder)
-        check(keys.recording == secondRecorder && attempts.count == 4, "a previous recorder cannot restore bindings during a later recording")
+        check(!keys.historyRegistered && keys.recording == secondRecorder && attempts.count == 4, "a previous recorder cannot restore bindings during a later recording")
         keys.endRecording()
         keys.trigger(retired)
         check(fired == 0 && keys.recording == nil && attempts.count == 5, "leaving settings restores the hotkey and ignores events from the retired binding")
         keys.trigger(eventIDs.last!)
-        check(fired == 2 && !keys.historyUnavailable, "the new hotkey uses the current action")
+        check(fired == 2 && keys.historyRegistered && !keys.historyUnavailable, "the new hotkey uses the current action")
         keys.set([])
 
         // Clipboard
@@ -190,6 +286,21 @@ enum SelfTest {
             return true
         }
         try? page.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:))?.representation(using: .png, properties: [:])?.write(to: sheet)
+        var retries = Reading.Retries()
+        let delayed = UUID(), deleted = UUID(), newer = UUID()
+        check(retries.record(.timeout, for: delayed) && !retries.canRead(delayed) && retries.canRead(newer), "OCR timeout does not delay other images")
+        check(retries.progress(delayed) == .waiting && retries.progress(newer) == .queued,
+              "a timeout has a different preview from an image still waiting its turn")
+        check(retries.resume(delayed) && retries.canRead(delayed) && !retries.resume(delayed), "one delayed retry after Vision timeout")
+        check(!retries.record(.timeout, for: delayed) && !retries.canRead(delayed), "no endless OCR retries")
+        _ = retries.record(.timeout, for: deleted)
+        retries.remove(deleted)
+        check(!retries.resume(deleted) && !retries.record(.failed, for: newer) && !retries.canRead(newer), "no OCR retries for missing or broken images")
+        check(retries.progress(delayed) == .failed && retries.progress(newer) == .failed,
+              "a final failure can be retried explicitly from the preview")
+        let cancelled = Reading.Worker(UUID())
+        cancelled.cancel()
+        check(cancelled.attempt(in: sheet) == nil, "a cancelled request never starts recognition")
         let found = Reading.words(in: sheet)
         check(found?.contains("рябину") == true && found?.contains("Thursday") == true, "text in a picture is read: \(found ?? "failed")")
         check(Reading.words(in: URL(fileURLWithPath: "/nowhere.png")) == nil, "a failure is not taken for a picture without words")
@@ -197,6 +308,17 @@ enum SelfTest {
         // Permission after an update
         check(Access.outdated(trusted: false, build: "b", last: "a") && !Access.outdated(trusted: true, build: "b", last: "a"), "an old permission is noticed")
         check(!Access.outdated(trusted: false, build: "b", last: "b") && !Access.outdated(trusted: false, build: "b", last: nil), "switched off by hand or never given is something else")
+        if Access.appControls {
+            let control = Access()
+            control.control = ControlAccess(system: false, any: false, posts: false)
+            control.compareGrant(String(repeating: "a", count: 40))
+            check(control.reviewBuild && !control.accessibility && !control.outdated,
+                  "a previous grant offers manual review without granting or resetting access")
+            control.control = ControlAccess(system: false, any: true, posts: false)
+            check(!control.reviewBuild && !control.accessibility, "a limited grant is never described as outdated")
+            control.control = ControlAccess(system: true, any: true, posts: true)
+            check(!control.reviewBuild && control.accessibility, "a current grant clears the review hint")
+        }
         check(Access.build.count >= 40, "the build knows itself: \(Access.build)")
 
         // Meetings
@@ -223,8 +345,57 @@ enum SelfTest {
         // Clipboard reading, on a private pasteboard
         let cs = ClipStore.shared
         check(cs.items.isEmpty, "the test clipboard starts with an empty history")
-        cs.board = NSPasteboard.withUniqueName()
-        defer { cs.board.releaseGlobally() }
+        check(cs.board.name != .general, "the scratch profile never uses the user's clipboard")
+        // Exercise the real worker with a synthetic file in the disposable profile.
+        let originalBoard = cs.board.changeCount
+        let picture = Clip(kind: .image, image: "pending-test.png")
+        cs.start()
+        cs.add(picture)
+        let pendingRead = cs.reading
+        check(cs.progress(picture) == .reading, "OCR in progress is visible while the UI stays responsive")
+        cs.paused = true
+        check(cs.reading == nil && pendingRead?.cancelled == true && cs.progress(picture) == .paused,
+              "pausing history cancels active recognition immediately")
+        cs.paused = false
+        let runningRead = cs.reading
+        Store.shared.s.readImages = false
+        cs.readPictures()
+        check(cs.reading == nil && runningRead?.cancelled == true && cs.progress(picture) == .off,
+              "switching off text recognition cancels the worker without stopping the clipboard")
+        Store.shared.s.readImages = true
+        cs.readPictures()
+        waitFor({ cs.progress(picture) == .failed }, timeout: 8)
+        check(cs.progress(picture) == .failed && cs.items.first?.words == nil,
+              "a missing file does not masquerade as an image without text")
+        try? FileManager.default.copyItem(at: sheet, to: Store.folder.appendingPathComponent("clips/pending-test.png"))
+        cs.retryReading(picture)
+        check(cs.progress(picture) == .reading, "manual OCR retry starts after a file becomes available")
+        waitFor({ cs.items.first?.words != nil }, timeout: Double(Reading.limit) + 5)
+        check(cs.items.first?.words == found && cs.items.first?.words != nil && cs.board.changeCount == originalBoard,
+              "only the current OCR result reaches history and never changes the pasteboard")
+        let toRemove = Clip(kind: .image, image: "remove-test.png")
+        cs.add(toRemove)
+        let removing = cs.reading
+        cs.delete(toRemove)
+        check(removing?.cancelled == true && cs.reading == nil, "deleting the active image cancels its worker")
+        let activeImage = Clip(kind: .image, image: "active.png")
+        let queuedImage = Clip(kind: .image, image: "queued.png")
+        let newestImage = Clip(kind: .image, image: "newest.png")
+        cs.add(activeImage)
+        cs.add(queuedImage)
+        cs.add(newestImage)
+        cs.retryReading(queuedImage)
+        check(cs.reading?.id == activeImage.id && cs.priority == queuedImage.id && cs.progress(queuedImage) == .queued,
+              "an explicit priority waits for the current recognition job")
+        cs.delete(activeImage)
+        check(cs.reading?.id == queuedImage.id && cs.priority == nil, "the requested image goes before a newer one")
+        cs.delete(queuedImage)
+        check(cs.reading?.id == newestImage.id, "deleting the priority image resumes the queue")
+        cs.clear()
+        check(cs.reading == nil && cs.priority == nil, "clear leaves no pending recognition")
+        check(cs.progress(Clip(kind: .image, words: "")) == .empty, "an empty result is distinct from a failure")
+        cs.stop()
+        workflowTests(check)
         func put(_ f: (NSPasteboard) -> Void) { cs.board.clearContents(); f(cs.board); cs.poll(wait: true) }
         cs.poll(wait: true)
         Store.shared.s.clipboard = false
@@ -416,7 +587,10 @@ enum SelfTest {
         }
         let screenCopy = ScreenshotCopy.shared
         let beforeShot = cs.board.changeCount
+        screenCopy.trigger(in: nil, at: Date())
+        check(screenCopy.outcome == .destination, "a non-file screenshot destination has a visible explanation")
         screenCopy.begin(in: shots)
+        check(screenCopy.outcome == .waiting, "the thumbnail wait has a status")
         _ = writeShot("ordinary", marked: false)
         RunLoop.main.run(until: Date().addingTimeInterval(0.25))
         check(cs.board.changeCount == beforeShot && cs.items.isEmpty, "ordinary images in the target folder are ignored")
@@ -425,6 +599,7 @@ enum SelfTest {
         check(!sample.isEmpty && cs.board.data(forType: .png) == sample && (try? Data(contentsOf: image)) == sample, "a new screenshot goes to the pasteboard and the original file stays intact")
         cs.poll(wait: true)
         check(cs.items.count == 1 && cs.items.first?.kind == .image, "a copied screenshot is recorded once")
+        check(screenCopy.outcome == .copied, "the screenshot status confirms a completed copy")
         check(ScreenshotCopy.picture(image, since: Date().addingTimeInterval(1)) == nil, "previous screenshots cannot be imported")
         let unmarked = writeShot("not-a-capture", marked: false)
         let flag = try! PropertyListSerialization.data(fromPropertyList: false, format: .binary, options: 0)
@@ -438,6 +613,7 @@ enum SelfTest {
         _ = writeShot("late")
         RunLoop.main.run(until: Date().addingTimeInterval(0.5))
         check(cs.board.string(forType: .string) == "later" && cs.items.count == 1, "a delayed thumbnail never overwrites a newer copy")
+        check(screenCopy.outcome == .superseded, "a newer copy explains why the screenshot was skipped")
         screenCopy.stop()
         screenCopy.begin(in: shots)
         cs.paused = true
@@ -455,6 +631,14 @@ enum SelfTest {
         check(cs.board.data(forType: .png) == sample && cs.items.count == 1, "a screenshot saved before the main queue catches up is still copied")
         screenCopy.stop()
         cs.clear()
+        let noHistory = Date()
+        _ = writeShot("fast-on-live-volume")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+        screenCopy.begin(in: shots, at: noHistory, replay: false)
+        waitFor { !cs.items.isEmpty }
+        check(cs.items.count == 1 && cs.board.data(forType: .png) == sample && screenCopy.outcome == .copied,
+              "a file saved before a live-only stream starts is recovered exactly once")
+        cs.clear()
         let small = NSBitmapImageRep(data: dot.tiffRepresentation!)!.representation(using: .png, properties: [:])!
         func metadata(_ name: String, _ value: Any, on url: URL) {
             let data = try! PropertyListSerialization.data(fromPropertyList: value, format: .binary, options: 0)
@@ -467,6 +651,35 @@ enum SelfTest {
         check(ScreenshotCopy.picture(region, since: .distantPast) == nil, "a window capture cannot fulfil a full-screen request")
         metadata("kMDItemScreenCaptureType", "display", on: region)
         check(ScreenshotCopy.picture(region, since: .distantPast)?.png == sample, "a display capture is eligible")
+        screenCopy.armNext(in: nil)
+        check(screenCopy.outcome == .destination, "manual screenshot copy needs a file destination")
+        screenCopy.armNext(in: shots)
+        check(screenCopy.armed, "an explicit one-shot request needs no global keyboard listener")
+        screenCopy.stop()
+        _ = writeShot("cancelled-manual")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        check(cs.items.isEmpty && !screenCopy.armed, "cancelled one-shot requests do not copy later pictures")
+        screenCopy.armNext(in: shots)
+        cs.board.clearContents(); cs.board.setString("keep new copy", forType: .string)
+        _ = writeShot("manual-superseded")
+        waitFor { screenCopy.outcome == .superseded }
+        check(cs.board.string(forType: .string) == "keep new copy" && cs.items.isEmpty && screenCopy.outcome == .superseded,
+              "a manual request respects a newer copy")
+        screenCopy.armNext(in: shots)
+        screenCopy.trigger(in: shots, at: Date())
+        _ = writeShot("manual-ignored", marked: false)
+        let single = writeShot("manual-display")
+        waitFor { screenCopy.outcome == .copied }
+        _ = writeShot("manual-second")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        check(!screenCopy.armed && screenCopy.outcome == .copied && cs.items.count == 1
+              && cs.board.data(forType: .png) == sample && (try? Data(contentsOf: single)) == sample,
+              "manual copy consumes one full-screen file, leaves it on disk and never arms twice")
+        cs.clear()
+        cs.paused = true
+        screenCopy.armNext(in: shots)
+        check(!screenCopy.armed, "an explicit request cannot override a paused clipboard")
+        cs.paused = false
         func writeSmall(_ name: String) -> URL {
             let url = shots.appendingPathComponent(name + ".png")
             try? small.write(to: url, options: .atomic)
@@ -765,6 +978,11 @@ enum SelfTest {
         try? FileManager.default.createDirectory(at: Journal.folder, withIntermediateDirectories: true)
         for d in 10...19 { try? Data("x".utf8).write(to: Journal.folder.appendingPathComponent("2020-01-\(d).txt")) }
         Journal.shared.check(true)
+        let lateOCR = Journal.began("clip.words", slow: 10)
+        Journal.shared.check(false)
+        Journal.shared.check(true)
+        lateOCR(true)
+        check(Journal.now.counts["clip.words"] == nil, "a background task cannot leak into a later journal session")
         check(Journal.now.freezeCount == 0 && Journal.now.ownFreezeCount == 0, "a new journal starts with zero freezes")
         RunLoop.main.run(until: Date().addingTimeInterval(0.6))
         // A busy Mac may really hold this up for a moment, but never that long and not in that function.
@@ -775,6 +993,12 @@ enum SelfTest {
         waitFor({ Journal.now.freezes.contains(where: { $0.place.contains("stall") }) }, timeout: 12)
         let caught = Journal.now.freezes.last { $0.place.contains("stall") }
         check(calm == 0 && caught.map { $0.ours && $0.seconds > 0.6 && $0.seconds < 3 && $0.place.contains("after: a test") && $0.place.contains("worked ") } ?? false, "a freeze is caught with its place: \(Journal.now.freezes)")
+        for duration in [53.83, 0.28, 0.25] { Journal.took("clip.words", duration, slow: 10) }
+        let report = Health.shared.report
+        check(report.contains("clip.words: 3 times, average 18.12 s, worst 53.83 s, last 250 ms") && report.contains("background OCR"),
+              "a cold OCR run shows its mean, maximum and last duration separately from UI freezes")
+        check(report.contains("global input") && report.contains("⌘⇧3") && report.contains("⌃⌘V"),
+              "the report separates keyboard monitoring from registered history shortcuts")
         Journal.took("test.fast", 0.001); Journal.took("test.fast", 0.003); Journal.took("test.bad", 0.02, ok: false)
         check(Journal.now.counts["test.fast"].map { $0.times == 2 && $0.worst == 0.003 } ?? false && Journal.now.counts["test.bad"]?.failed == 1, "functions are counted")
         check(Health.shared.report.contains("stall") && Health.shared.report.contains("test.fast: 2 times"), "the report has the journal's part")
@@ -987,6 +1211,80 @@ enum SelfTest {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         app.finishLaunching()
+        MainActor.assumeIsolated {
+            let owner = AppDelegate(), menu = NSMenu()
+            let currentMenu = NSApp.mainMenu, currentLanguage = Language.current
+            let control = Access.shared.control, clipboard = Store.shared.s.clipboard
+            let listening = Access.shared.listening
+            defer {
+                NSApp.mainMenu = currentMenu
+                Access.shared.control = control
+                Access.shared.listening = listening
+                Language.use(currentLanguage)
+                Store.shared.s.clipboard = clipboard
+            }
+            Access.shared.control = ControlAccess(system: false, any: false, posts: false)
+            Store.shared.s.clipboard = false
+            owner.menuNeedsUpdate(menu)
+            check(NSApp.mainMenu === currentMenu, "status menu does not load the edit menu")
+            let rendered = menu.items
+            owner.menuNeedsUpdate(menu)
+            check(rendered.count == menu.items.count && zip(rendered, menu.items).allSatisfy { $0 === $1 },
+                  "refreshing identical menu content preserves item identity and pointer selection")
+            check(menu.item(withTitle: tr("История буфера"))?.isEnabled == false, "history menu disabled when history is off")
+            check(menu.items.filter { !$0.isSeparatorItem }.allSatisfy { item in
+                guard let selector = item.action else { return false }
+                return item.target === owner && owner.responds(to: selector)
+            }, "all status menu actions have live targets")
+            Store.shared.s.clipboard = true
+            Access.shared.listening = false
+            owner.menuNeedsUpdate(menu)
+            let oneShot = tr("Скопировать следующий снимок (15 с)")
+            check(menu.item(withTitle: oneShot)?.isEnabled == true, "the one-shot action is available without keyboard access")
+            if let button = menu.item(withTitle: oneShot) {
+                menu.performActionForItem(at: menu.index(of: button))
+                owner.menuNeedsUpdate(menu)
+                check(screenCopy.armed && menu.item(withTitle: tr("Отменить ожидание снимка")) != nil,
+                      "arming in the menu changes the action to cancellation")
+                if let cancel = menu.item(withTitle: tr("Отменить ожидание снимка")) {
+                    menu.performActionForItem(at: menu.index(of: cancel))
+                }
+                check(!screenCopy.armed, "the menu cancels a pending shot without touching screen contents")
+            }
+            Access.shared.control = ControlAccess(system: true, any: true, posts: true)
+            Access.shared.listening = true
+            owner.menuNeedsUpdate(menu)
+            check(menu.item(withTitle: oneShot) == nil, "a working global listener needs no extra screenshot action")
+            for lang in ["en", "ru"] {
+                Language.use(lang)
+                owner.menuNeedsUpdate(menu)
+                check(menu.item(withTitle: tr("История буфера"))?.isEnabled == true &&
+                      menu.item(withTitle: tr("Проверить обновления…")) != nil, "history and update menu in \(lang)")
+                check(menu.item(withTitle: tr("Пауза на 15 минут"))?.isEnabled == true &&
+                      menu.item(withTitle: tr("Закрепить остров"))?.isEnabled == true,
+                      "quick actions for history privacy and island are available")
+                check(menu.items.filter { !$0.isSeparatorItem && $0.action != nil }.allSatisfy { $0.image != nil },
+                      "every visible menu action has a valid SF Symbol")
+                if let pause = menu.item(withTitle: tr("Пауза на 15 минут")) {
+                    menu.performActionForItem(at: menu.index(of: pause))
+                    let left = ClipStore.shared.historyPause?.until?.timeIntervalSinceNow ?? 0
+                    check((890...901).contains(left), "status menu pauses clipboard capture for fifteen minutes")
+                    owner.menuNeedsUpdate(menu)
+                    if let resume = menu.item(withTitle: tr("Возобновить историю")) {
+                        menu.performActionForItem(at: menu.index(of: resume))
+                    }
+                    check(!ClipStore.shared.paused, "status menu resumes clipboard capture, including after relocalization")
+                }
+                owner.ensureEditMenu()
+                let first = NSApp.mainMenu
+                owner.ensureEditMenu()
+                check(first != nil && first === NSApp.mainMenu, "reuse localized edit menu in \(lang)")
+                let edit = first?.items.first { $0.submenu?.title == tr("Правка") }?.submenu
+                check(edit?.item(withTitle: tr("Вставить"))?.keyEquivalent == "v" &&
+                      edit?.item(withTitle: tr("Скопировать"))?.keyEquivalent == "c", "copy and paste shortcuts in \(lang)")
+            }
+            check(!Updates.shared.enabled, "no updater in an isolated test profile")
+        }
         let win = NSWindow(contentRect: CGRect(x: 200, y: 200, width: 400, height: 300), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         win.isReleasedWhenClosed = false
         win.alphaValue = 0.02
@@ -1097,7 +1395,7 @@ enum Shots {
                 let t = String(repeating: "Строка номер \(i), a line of text. ", count: i % 9 == 0 ? 130 : 1 + i % 20)
                 ClipStore.shared.add(i % 3 == 0 ? Clip(kind: .image, image: "none.png", size: "1200 × \(800 + i)", words: t, app: "Preview") : Clip(kind: i % 7 == 0 ? .link : .text, text: t, app: "Safari"))
             }
-            let cs = ClipPanelState(), cw = window(CGRect(x: 100, y: 100, width: 760, height: 480), EmptyView(), 5)
+            let cs = ClipPanelState(), cw = window(CGRect(origin: CGPoint(x: 100, y: 100), size: ClipPanel.size), EmptyView(), 5)
             if env["SNEGIR_WARM"] != nil {
                 print(String(format: "memory %.0f MB", Health.memory()))
                 scene("clips prepared") { cw.contentView = NSHostingView(rootView: ClipPanelView(state: cs, choose: {})); ClipPanel.warm(cw) }
@@ -1176,7 +1474,12 @@ enum Shots {
 
     static func run(to folder: String) {
         try? FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        let env = ProcessInfo.processInfo.environment
+        let names = Set((env["SNEGIR_SHOTS"] ?? "").split(separator: ",").map(String.init))
+        let dark = env["SNEGIR_SHOT_THEME"] == "dark"
+        NSApp.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         func shot<V: View>(_ name: String, _ size: CGSize, _ view: V) {
+            guard names.isEmpty || names.contains(name) else { return }
             let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
             let w = NSWindow(contentRect: CGRect(origin: CGPoint(x: -5000, y: -5000), size: size), styleMask: .borderless, backing: .buffered, defer: false)
             w.isReleasedWhenClosed = false
@@ -1190,19 +1493,78 @@ enum Shots {
             w.close()
         }
         if CommandLine.arguments.contains("--glass") { glass(folder); return }
+        Store.shared.s.glass = env["SNEGIR_SHOT_GLASS"] == "1"
+        let version = ReleaseVersion.current ?? ReleaseVersion("2.0.1")!
+        let steps: [(String, SetupStep)] = [
+            ("install", .ready(version, previous: nil)), ("update", .ready(version, previous: ReleaseVersion("2.0.0"))),
+            ("installed", .installed), ("error", .failed(.recovery)), ("retry", .failed(.occupied)), ("busy", .copying)
+        ]
+        for (name, step) in steps {
+            shot("setup-" + name, SetupCard.size, SetupCard(step: step, proceed: {}, close: {}))
+        }
         let rights = Permissions.shared
         rights.live = false
+        Access.shared.control = ControlAccess(system: false, any: false, posts: false)
         rights.players = [.init(id: "com.spotify.client", name: "Spotify", grant: .ask), .init(id: "com.apple.Music", name: "Music", grant: .closed)]
         rights.clipboard = .on; rights.calendar = .off
         for p in Page.allCases {
             Router.shared.page = p
-            if p == .health { Store.shared.s.journal = true; Journal.shared.check(true); Journal.took("window.find", 0.165); Journal.took("clip.read", 0.031) }
-            shot("settings-" + p.rawValue, CGSize(width: 920, height: p == .home ? 700 : 1000), SettingsView())
+            if p == .health { Store.shared.s.journal = true; Journal.shared.check(true); Journal.took("window.find", 0.165); Journal.took("clip.read", 0.031)
+                for seconds in [53.83, 0.28, 0.25] { Journal.took(Journal.pictureText, seconds, slow: 10) }
+            }
+            shot("settings-" + p.rawValue, CGSize(width: SettingsView.standard.width, height: p == .home || p == .appearance ? SettingsView.standard.height : 1000), SettingsView())
         }
+        Router.shared.page = .home
+        shot("settings-small", SettingsView.least, SettingsView())
+        var colors = ColorPreferences()
+        colors.mode = .custom
+        colors[.navigation] = TintRGB(0x7199ef)
+        colors[.switches] = TintRGB(0x68c6a0)
+        colors[.filters] = TintRGB(0x89b5ff)
+        colors[.selection] = TintRGB(0x72dbc8)
+        colors[.island] = TintRGB(0xb495ff)
+        colors[.playback] = TintRGB(0xffb356)
+        colors[.volume] = TintRGB(0x75baff)
+        colors[.brightness] = TintRGB(0xffbb52)
+        colors[.trackpad] = TintRGB(0xa4ecce)
+        colors[.window] = TintRGB(0x678dee)
+        func custom(_ draw: () -> Void) {
+            let initial = Store.shared.s.colors
+            Store.shared.s.colors = colors
+            defer { Store.shared.s.colors = initial }
+            draw()
+        }
+        custom {
+            shot("settings-home-custom", SettingsView.standard, SettingsView())
+            Router.shared.page = .appearance
+            shot("appearance-custom", SettingsView.standard, SettingsView())
+            shot("appearance-small", SettingsView.least, SettingsView())
+            Store.shared.s.colors.mode = .system
+            shot("appearance-system", SettingsView.standard, SettingsView())
+            Router.shared.page = .home
+        }
+        Router.shared.query = "timer"
+        shot("settings-search", SettingsView.standard, SettingsView())
+        Router.shared.query = "blank-result"
+        shot("settings-empty", SettingsView.least, SettingsView())
+        Router.shared.query = ""
         Journal.shared.check(false)
-        Access.shared.accessibility = true
         rights.players = [.init(id: "com.spotify.client", name: "Spotify", grant: .on), .init(id: "com.apple.Music", name: "Music", grant: .on)]; rights.calendar = .on
         Router.shared.page = .access
+        if Access.appControls {
+            let players = rights.players
+            rights.players = []
+            shot("settings-access-limited", SettingsView.least, SettingsView())
+            Access.shared.compareGrant(String(repeating: "a", count: 40))
+            shot("settings-access-update", SettingsView.standard, SettingsView())
+            Access.shared.compareGrant(nil)
+            rights.players = players
+            Access.shared.control = ControlAccess(system: false, any: true, posts: false)
+            shot("settings-access-selected", CGSize(width: 920, height: 700), SettingsView())
+        }
+        Access.shared.control = ControlAccess(system: true, any: true, posts: true)
+        shot("settings-access-input", SettingsView.standard, SettingsView())
+        Access.shared.listening = true
         shot("settings-access-ready", CGSize(width: 920, height: 1000), SettingsView())
         let st = PadState()
         st.levels = [.volume: 0.45, .brightness: 0.8]
@@ -1210,35 +1572,66 @@ enum Shots {
         st.finger = st.trail.last
         st.commit()
         shot("pad", CGSize(width: 400, height: 250), PadView(state: st))
+        custom { shot("pad-custom", CGSize(width: 400, height: 250), PadView(state: st)) }
         let store = ClipStore.shared
         store.add(Clip(kind: .code, text: "func hello() {\n  return 1;\n}", app: "Xcode"))
         store.add(Clip(kind: .color, text: "#E5443B", app: "Figma"))
         store.add(Clip(kind: .link, text: "https://example.com/page?utm_source=x&id=4", app: "Safari"))
         store.add(Clip(kind: .text, text: "Купить снегирю рябины", app: "Заметки"))
-        shot("clips", CGSize(width: 760, height: 480), ClipPanelView(state: ClipPanelState(), choose: {}))
+        shot("clips", ClipPanel.size, ClipPanelView(state: ClipPanelState(), choose: {}))
+        custom {
+            shot("clips-custom", ClipPanel.size, ClipPanelView(state: ClipPanelState(), choose: {}))
+            Store.shared.s.colors[.filters] = .black
+            Store.shared.s.colors[.selection] = .black
+            shot("clips-black", ClipPanel.size, ClipPanelView(state: ClipPanelState(), choose: {}))
+        }
+        let hover = ClipPanelState()
+        hover.kind = .link
+        shot("clips-links", ClipPanel.size, ClipPanelView(state: hover, choose: {}))
+        hover.togglePin()
+        hover.kind = nil
+        hover.pinnedOnly = true
+        hover.acceptsPaste = false
+        store.pause(until: Date().addingTimeInterval(900))
+        shot("clips-pinned", CGSize(width: 768, height: 485), ClipPanelView(state: hover, choose: {}))
+        hover.togglePin()
+        shot("clips-empty", ClipPanel.size, ClipPanelView(state: hover, choose: {}))
+        store.paused = false
         let log = (0..<120).map { $0 % 9 == 4 ? "" : "17:\($0) строка журнала 🔥 freeze \($0 * 7) ms: some words that are long enough to need a second line here" }.joined(separator: "\n")
         store.add(Clip(kind: .text, text: log, app: "Terminal"))
-        shot("clips-long", CGSize(width: 760, height: 480), ClipPanelView(state: ClipPanelState(), choose: {}))
+        shot("clips-long", ClipPanel.size, ClipPanelView(state: ClipPanelState(), choose: {}))
         store.delete(store.items[0])
         if let r = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1200, pixelsHigh: 800, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) {
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: r)
-            NSGradient(starting: .systemRed, ending: .darkGray)?.draw(in: CGRect(x: 0, y: 0, width: 1200, height: 800), angle: 60)
+            NSColor(white: 0.95, alpha: 1).setFill()
+            NSRect(x: 0, y: 0, width: 1200, height: 800).fill()
+            let title = Language.current == "ru" ? "Итоги встречи" : "Meeting notes"
+            let date = Language.current == "ru" ? "Четверг, 13:45" : "Thursday, 13:45"
+            (title as NSString).draw(at: CGPoint(x: 80, y: 560), withAttributes: [.font: NSFont.systemFont(ofSize: 75, weight: .bold), .foregroundColor: NSColor.black])
+            (date as NSString).draw(at: CGPoint(x: 80, y: 465), withAttributes: [.font: NSFont.systemFont(ofSize: 48), .foregroundColor: NSColor.darkGray])
+            NSColor(white: 0.78, alpha: 1).setFill()
+            for i in 0..<4 { NSRect(x: 80, y: 342 - i * 62, width: i == 3 ? 580 : 1040, height: 17).fill() }
             NSGraphicsContext.restoreGraphicsState()
-            try? r.representation(using: .png, properties: [:])?.write(to: Store.folder.appendingPathComponent("clips/none.png"))
+            let data = r.representation(using: .png, properties: [:])
+            for (name, words) in [("picture", Optional(title + "\n" + date)), ("queued", nil)] {
+                let path = name + ".png"
+                try? data?.write(to: Store.folder.appendingPathComponent("clips/" + path))
+                store.add(Clip(kind: .image, image: path, size: "1200 × 800", words: words, app: "Preview"))
+                shot("clips-" + name, ClipPanel.size, ClipPanelView(state: ClipPanelState(), choose: {}))
+                store.delete(store.items[0])
+            }
         }
-        store.add(Clip(kind: .image, image: "none.png", size: "1200 × 800", words: "Счёт за электричество № 4821\nИтого 420", app: "Preview"))
-        shot("clips-picture", CGSize(width: 760, height: 480), ClipPanelView(state: ClipPanelState(), choose: {}))
-        store.delete(store.items[0])
         let ts = ClipPanelState()
         ts.source = store.items[1]
-        shot("clips-change", CGSize(width: 760, height: 480), ClipPanelView(state: ts, choose: {}))
+        shot("clips-change", ClipPanel.size, ClipPanelView(state: ts, choose: {}))
         let n = NotchState.shared
         n.hasNotch = true
         NowPlaying.shared.track = Track(app: "com.apple.Music", title: "Песня для примера", artist: "Исполнитель", duration: 215, elapsed: 80, stamp: Date().timeIntervalSince1970, playing: true)
         func cover(_ c: NSColor) -> NSImage { NSImage(size: CGSize(width: 160, height: 160), flipped: false) { NSGradient(starting: c, ending: .black)!.draw(in: $0, angle: 60); return true } }
         NowPlaying.shared.art = cover(.systemTeal)
-        Battery.shared.start()
+        n.still = true
+        Battery.shared.percent = 94
         shot("notch-closed", CGSize(width: 680, height: 260), NotchView().background(Color(white: 0.75)))
         let ns = Notices.shared
         ns.add(Notice(id: "a", app: "Calendar", title: "Созвон с командой", body: "Через 10 минут", date: Date().addingTimeInterval(-2400)))
@@ -1257,10 +1650,19 @@ enum Shots {
         shot("notice-reply-written", CGSize(width: 680, height: 260), NotchView().background(Color(white: 0.75)))
         Answer.shared.reset(); ns.remove(asks)
         n.peek = false
+        n.tab = .timer
+        n.pinned = true
+        Countdown.shared.start(25)
+        Countdown.shared.togglePause()
+        shot("notch-paused", NotchController.area, NotchView().background(Color(white: 0.32)))
+        custom { shot("timer-custom", NotchController.area, NotchView().background(Color(white: 0.32))) }
+        Countdown.shared.cancel()
+        n.pinned = false
         n.tab = .home
         let ag = Agenda.shared, now = Date()
         ag.allowed = true
         shot("notch-free", CGSize(width: 680, height: 260), NotchView().background(Color(white: 0.75)))
+        custom { shot("notch-custom", NotchController.area, NotchView().background(Color(white: 0.32))) }
         ag.meetings = [Meeting(id: "1", title: "Созвон с командой", start: now.addingTimeInterval(24 * 60), end: now.addingTimeInterval(54 * 60), color: .systemOrange),
                        Meeting(id: "2", title: "Стоматолог на улице с длинным названием", start: now.addingTimeInterval(26 * 3600), end: now.addingTimeInterval(27 * 3600), color: .systemTeal)]
         shot("notch-meetings", CGSize(width: 680, height: 260), NotchView().background(Color(white: 0.75)))

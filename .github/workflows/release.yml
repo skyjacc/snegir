@@ -10,6 +10,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: SNEGIR_VERSION="${GITHUB_REF_NAME#v}" ./build.sh
       - run: ./dmg.sh
-      # A release that was made by hand keeps its own file.
-      - run: gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" Snegir.dmg --generate-notes --draft
+      # Only the release Mac can prepare the signed pair. An independently
+      # built CI image cannot be combined with the local signed manifest.
+      - run: gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --generate-notes --draft
         env: { GH_TOKEN: "${{ github.token }}" }

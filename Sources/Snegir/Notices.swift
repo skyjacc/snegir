@@ -193,7 +193,7 @@ struct NoticeCard: View {
     static let width: CGFloat = 420
     var notice: Notice
     var bar: CGFloat
-    @State private var over = false
+    @ViewState private var over = false
 
     static func height(_ n: Notice, bar: CGFloat) -> CGFloat {
         let font = NSFont.systemFont(ofSize: 13)
@@ -356,7 +356,7 @@ struct NoticesTab: View {
 
 private struct NoticeRow: View {
     var notice: Notice
-    @State private var over = false
+    @ViewState private var over = false
     var body: some View {
         Button { Notices.shared.open(notice); NotchState.shared.close() } label: {
             HStack(spacing: 10) {

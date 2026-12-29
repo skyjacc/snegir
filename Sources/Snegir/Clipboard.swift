@@ -70,11 +70,15 @@ final class ClipStore: ObservableObject {
     @Published private(set) var items: [Clip] = [] { didSet { version += 1 } }
     /// Grows with every change, so that a search knows when it is out of date.
     private(set) var version = 0
-    @Published var paused = false { didSet { invalidateReads(); seen = board.changeCount } }
+    @Published private(set) var historyPause = Store.shared.s.historyPause
+    var paused: Bool {
+        get { historyPause != nil }
+        set { setPause(newValue ? HistoryPause(until: nil) : nil) }
+    }
     @Published private(set) var copyFailed = false
     private var generation = 0
-    var board = NSPasteboard.general   // self-tests use a private one
-    private var seen = NSPasteboard.general.changeCount { didSet { attempts = 0 } }
+    let board: NSPasteboard
+    private var seen: Int { didSet { attempts = 0 } }
     private var attempts = 0
     private var timer: Timer?
     private let folder = Store.folder.appendingPathComponent("clips")
@@ -85,26 +89,91 @@ final class ClipStore: ObservableObject {
     private let painter = DispatchQueue(label: "app.snegir.pictures", qos: .userInitiated)
 
     private init() {
+        let pasteboard: NSPasteboard = TemporaryProfile.current == nil ? .general : .withUniqueName()
+        board = pasteboard
+        seen = pasteboard.changeCount
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         if let d = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode([Clip].self, from: d) { items = saved }
     }
 
+    private var monitoring = false
+    private var resumeTimer: Timer?
+    var pauseLabel: String {
+        guard let deadline = historyPause?.until else { return tr("История на паузе") }
+        let time = deadline.formatted(.dateTime.hour().minute().locale(Language.locale))
+        return tr("Пауза до \(time)")
+    }
+
+    var polling: Bool { timer?.isValid == true }
+
     func start() {
-        guard timer == nil else { return }
+        monitoring = true
+        if let pause = historyPause, pause.expired(at: Date()) {
+            paused = false
+        } else if !polling && resumeTimer == nil {
+            resetMonitoring()
+        }
+    }
+
+    func stop() {
+        stopTimers()
+        invalidateReads()
+    }
+
+    private func stopTimers() {
+        monitoring = false
+        timer?.invalidate()
+        timer = nil
+        resumeTimer?.invalidate()
+        resumeTimer = nil
+    }
+
+    func pause(until deadline: Date?) {
+        let value = HistoryPause(until: deadline)
+        setPause(value.expired(at: Date()) ? nil : value)
+    }
+
+    func resumeIfNeeded(at now: Date = Date()) {
+        guard historyPause?.expired(at: now) == true else { return }
+        setPause(nil)
+    }
+
+    private func setPause(_ pause: HistoryPause?) {
+        guard historyPause != pause else { return }
+        historyPause = pause
+        Store.shared.s.historyPause = pause
+        invalidateReads()
+        resetMonitoring()
+    }
+
+    private func resetMonitoring() {
+        timer?.invalidate()
+        timer = nil
+        resumeTimer?.invalidate()
+        resumeTimer = nil
+        // Never import a copy made while monitoring was suspended.
         seen = board.changeCount
+        guard monitoring else { return }
+        if let pause = historyPause {
+            guard let date = pause.until else { return }
+            let t = Timer(fire: date, interval: 0, repeats: false) { [weak self] _ in
+                guard let self else { return }
+                if self.historyPause?.expired(at: Date()) == true { self.paused = false }
+                else { self.resetMonitoring() }
+            }
+            RunLoop.main.add(t, forMode: .common)
+            resumeTimer = t
+            return
+        }
         let t = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in self?.poll() }
         t.tolerance = 0.1
         RunLoop.main.add(t, forMode: .common)
         timer = t
-    }
-
-    func stop() {
-        timer?.invalidate()
-        timer = nil
-        invalidateReads()
+        readPictures()
     }
 
     private func invalidateReads() {
+        cancelReading()
         generation &+= 1
         ScreenshotCopy.shared.stop()
         if textTooLarge { textTooLarge = false }
@@ -154,7 +223,7 @@ final class ClipStore: ObservableObject {
         guard attempts > 0 else { return }
         let remaining = attempts - 1
         attempts = 0
-        guard let app = sourceApp else { return }
+        guard board.name != .general || PasteboardAccess.current != .denied, let app = sourceApp else { return }
         // NSPasteboard and its lazy items share a mutable type cache. Only immutable
         // values may cross to the worker, even if the board was obtained by name.
         guard let snapshot = board.pasteboardItems, board.changeCount == change else { return }
@@ -316,57 +385,115 @@ final class ClipStore: ObservableObject {
         readPictures()
     }
 
-    private var reading = false
-    private var unread: Set<UUID> = [] // did not work out, tried again after the next start
+    @Published private(set) var reading: Reading.Worker?
+    @Published private(set) var priority: UUID?
+    @Published private var retries = Reading.Retries()
     private let quiet = DispatchQueue(label: "app.snegir.reading", qos: .utility)
 
-    /// Reads the text in pictures one after another, the newest first.
+    func progress(_ clip: Clip) -> Reading.Progress {
+        if let words = clip.words { return words.isEmpty ? .empty : .done }
+        guard Store.shared.s.clipboard && Store.shared.s.readImages else { return .off }
+        if paused { return .paused }
+        if reading?.id == clip.id { return .reading }
+        return retries.progress(clip.id)
+    }
+
+    /// Give an explicit request the next turn. Never interrupt another image
+    /// to move this one forward, as Vision may still be preparing its model.
+    func retryReading(_ clip: Clip) {
+        guard polling, let item = items.first(where: { $0.id == clip.id }),
+              item.kind == .image, item.image != nil, item.words == nil,
+              [.queued, .failed].contains(progress(item)) else { return }
+        retries.remove(item.id)
+        priority = item.id
+        readPictures()
+    }
+
+    private func cancelReading() {
+        if let reading {
+            reading.cancel()
+            self.reading = nil
+        }
+        if priority != nil { priority = nil }
+    }
+
+    /// One worker at a time. The visible request gets priority, then the newest image.
     func readPictures() {
-        guard !reading, timer != nil, Store.shared.s.readImages, let c = items.first(where: { $0.kind == .image && $0.words == nil && !unread.contains($0.id) }), let n = c.image else { return }
-        reading = true
-        let file = folder.appendingPathComponent(n)
+        guard !paused, polling, Store.shared.s.clipboard, Store.shared.s.readImages else {
+            cancelReading()
+            return
+        }
+        guard reading == nil else { return }
+        func pending(_ c: Clip) -> Bool {
+            c.kind == .image && c.image != nil && c.words == nil && retries.canRead(c.id)
+        }
+        let requested = priority.flatMap { id in items.first { $0.id == id && pending($0) } }
+        if priority != nil { priority = nil }
+        guard let image = requested ?? items.first(where: pending), let name = image.image else { return }
+        let job = Reading.Worker(image.id), file = folder.appendingPathComponent(name)
+        reading = job
         quiet.async { [weak self] in
-            let done = Journal.began("clip.words", slow: 10), words = Reading.words(in: file)
-            done(words != nil)
+            let done = Journal.began(Journal.pictureText, slow: 10)
+            guard let result = job.attempt(in: file) else { return }
+            if case .text = result { done(true) } else { done(false) }
             DispatchQueue.main.async {
-                guard let self else { return }
-                self.reading = false
-                if words == nil { self.unread.insert(c.id) } else if let i = self.items.firstIndex(where: { $0.id == c.id }) { self.items[i].words = words; self.save() }
-                self.readPictures()
+                guard let self, self.reading === job else { return }
+                self.reading = nil
+                defer { self.readPictures() }
+                guard !self.paused, self.polling, Store.shared.s.readImages, Store.shared.s.clipboard,
+                      let i = self.items.firstIndex(where: { $0.id == job.id && $0.image == name }) else { return }
+                if self.retries.record(result, for: job.id) {
+                    let id = job.id
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
+                        guard let self, self.retries.resume(id) else { return }
+                        self.readPictures()
+                    }
+                } else if case .text(let words) = result {
+                    self.items[i].words = words
+                    self.save()
+                }
             }
         }
     }
 
     private func drop(_ c: Clip) {
+        if reading?.id == c.id { reading?.cancel(); reading = nil }
+        if priority == c.id { priority = nil }
+        retries.remove(c.id)
         guard let n = c.image else { return }
         for s in ClipStore.sides { images.removeObject(forKey: "\(s) \(n)" as NSString) }
         try? FileManager.default.removeItem(at: folder.appendingPathComponent(n))
     }
 
-    func delete(_ c: Clip) { items.removeAll { $0.id == c.id }; drop(c); save() }
+    func delete(_ c: Clip) { items.removeAll { $0.id == c.id }; drop(c); save(); readPictures() }
     func pin(_ c: Clip) { if let i = items.firstIndex(where: { $0.id == c.id }) { items[i].pinned.toggle(); save() } }
-    func clear() { invalidateReads(); seen = board.changeCount; items.filter { !$0.pinned }.forEach(drop); items.removeAll { !$0.pinned }; save() }
+    func clear() { invalidateReads(); seen = board.changeCount; items.filter { !$0.pinned }.forEach(drop); items.removeAll { !$0.pinned }; save(); readPictures() }
 
-    /// One after another and beside the main thread: on a busy Mac the disk can take seconds to answer.
-    let saver = DispatchQueue(label: "app.snegir.history", qos: .utility)
-
-    private func save() {
-        saver.async { [items, file] in
-            guard let d = try? JSONEncoder().encode(items) else { return }
-            try? d.write(to: file, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    @Published private(set) var saveFailed = false
+    private lazy var writer = HistoryWriter { [weak self, file] snapshot in
+        let failed: Bool
+        do {
+            let data = try JSONEncoder().encode(snapshot)
+            try data.write(to: file, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            failed = false
+        } catch { failed = true }
+        DispatchQueue.main.async { [weak self] in
+            if self?.saveFailed != failed { self?.saveFailed = failed }
         }
     }
+    var saver: DispatchQueue { writer.queue }
+    private func save() { writer.submit(items) }
 
     /// Waits for the last copy to reach the disk, before quitting.
     func finish() {
-        timer?.invalidate()
-        timer = nil
+        stopTimers()
+        cancelReading()
         if !pending.isEmpty {
             reader.sync {}
             for request in pending { complete(request) }
         }
-        saver.sync {}
+        writer.finish()
     }
 
     /// What is there already. Unpacking a big picture takes a fifth of a second, so the main thread never does it.
@@ -415,16 +542,27 @@ final class ClipStore: ObservableObject {
         return written
     }
 
-    static func filter(_ items: [Clip], query: String, kind: ClipKind?) -> [Clip] {
-        let words = query.lowercased().split(separator: " ")
-        let hits = items.filter { c in
-            guard kind == nil || c.kind == kind else { return false }
-            if words.isEmpty { return true }
-            // The title of a text is the text itself, and one can be as long as a book.
-            let places = c.kind == .image || c.kind == .file ? [c.title, c.readable, c.app] : [c.app, c.text]
-            return words.allSatisfy { w in places.contains { $0.localizedCaseInsensitiveContains(w) } }
+    static func filter(_ items: [Clip], query: String, kind: ClipKind?, pinnedOnly: Bool = false,
+                       job: Operation? = nil) -> [Clip] {
+        let words = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        var pinned = [Clip](), others = [Clip]()
+        for clip in items {
+            if job?.isCancelled == true { return [] }
+            guard (!pinnedOnly || clip.pinned), kind == nil || clip.kind == kind else { continue }
+            if !words.isEmpty {
+                let places: [String]
+                switch clip.kind {
+                case .image: places = [clip.app, clip.title, clip.readable]
+                case .file: places = [clip.app, clip.title] + clip.paths
+                default: places = [clip.app, clip.text]
+                }
+                guard words.allSatisfy({ word in
+                    job?.isCancelled != true && places.contains { $0.localizedCaseInsensitiveContains(word) }
+                }) else { continue }
+            }
+            if clip.pinned { pinned.append(clip) } else { others.append(clip) }
         }
-        return hits.filter(\.pinned) + hits.filter { !$0.pinned }
+        return pinned + others
     }
 }
 

@@ -122,7 +122,8 @@ struct AXWindow {
     let element: AXUIElement
 
     static func front() -> AXWindow? {
-        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              ControlAccess.current.allowsWindow(app.bundleIdentifier) else { return nil }
         let ax = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(ax, 0.5)
         var v: CFTypeRef?
@@ -131,6 +132,7 @@ struct AXWindow {
     }
 
     static func at(_ p: CGPoint) -> AXWindow? {
+        guard ControlAccess.current.scope == .system else { return nil }
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, 0.25)
         var hit: AXUIElement?
@@ -215,7 +217,10 @@ enum WindowMover {
     private static var last: (window: AXUIElement, snap: Snap, turn: Int, frame: CGRect)?
 
     static func snapFront(_ snap: Snap) {
-        guard let w = AXWindow.front() else { return }
+        guard let w = AXWindow.front() else {
+            NotchState.shared.flash(icon: "macwindow", text: tr("Нет окна"))
+            return
+        }
         apply(snap, to: w)
     }
 
@@ -350,6 +355,16 @@ final class WindowDrag {
     }
 }
 
+private struct SnapOutline: View {
+    @ThemePalette private var palette
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        shape.fill(palette[.window].fill.opacity(0.24))
+            .overlay(shape.strokeBorder(palette[.window].mark.opacity(0.95), lineWidth: 2))
+            .padding(4)
+    }
+}
+
 final class SnapPreview {
     private lazy var panel: NSPanel = {
         let p = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
@@ -359,10 +374,7 @@ final class SnapPreview {
         p.hasShadow = false
         p.level = .floating
         p.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
-        p.contentView = NSHostingView(rootView: RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .fill(Look.pearl.opacity(0.24))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Look.pearl.opacity(0.9), lineWidth: 2))
-            .padding(4))
+        p.contentView = NSHostingView(rootView: SnapOutline())
         return p
     }()
     private var visible = false
@@ -418,6 +430,9 @@ final class Hotkeys: ObservableObject {
     private var serial: UInt32 = 0
     @Published private(set) var failed: [KeyCombo] = []
     @Published private(set) var historyUnavailable = false
+    var historyRegistered: Bool {
+        recording == nil && bindings.first?.combo == .history && bindings.first?.release != nil
+    }
     @Published private(set) var recording: UUID?
 
     func set(_ list: [(KeyCombo, () -> Void)]) {

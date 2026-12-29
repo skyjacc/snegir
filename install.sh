@@ -37,22 +37,32 @@ fi
 
 say "Building. The first time takes a few minutes."
 log=$(mktemp)
+trap 'rm -f "$log"' EXIT
 "$src/build.sh" >"$log" 2>&1 || { tail -30 "$log"; stop "The build failed. Please send the lines above: https://github.com/skyjacc/snegir/issues" }
 
 apps="${SNEGIR_APPS:-/Applications}"
 [[ -w "$apps" ]] || { apps="$HOME/Applications"; mkdir -p "$apps" }
 app="$apps/Snegir.app"
 [[ ! -e "$app" || "$(defaults read "$app/Contents/Info" CFBundleIdentifier 2>/dev/null)" == app.snegir.mac ]] || stop "$app is a different app, not touching it."
-# An older copy may be running from anywhere, not only from Applications.
-osascript -e 'if application id "app.snegir.mac" is running then tell application id "app.snegir.mac" to quit' >/dev/null 2>&1 || true
-for i in {1..20}; do pgrep -xq Snegir || break; sleep 0.25; done
-rm -rf "$app"
-# The permission belongs to the old build. Without this it looks granted but does not work.
-tccutil reset Accessibility app.snegir.mac >/dev/null 2>&1 || true
-# The entry is gone already, so Snegir need not offer to remove it.
-defaults delete app.snegir.mac accessBuild >/dev/null 2>&1 || true
-defaults write app.snegir.mac seenBuild installed
-cp -R "$src/Snegir.app" "$app"
-open "$app"
+[[ ! -L "$app" ]] || stop "A symbolic link already occupies $app. Choose another folder."
+if pgrep -xq Snegir; then
+  stop "Quit Snegir from its bird menu and run this again. Your running copy has not been changed."
+fi
+# Verify the new copy before moving the previous one. Permissions belong to
+# the user, including per-app access on macOS 27.3.
+stage=$(mktemp -d "$apps/.Snegir-setup.XXXXXXXX")
+ditto "$src/Snegir.app" "$stage/Snegir.app"
+codesign --verify --deep --strict "$stage/Snegir.app"
+if [[ -e "$app" ]]; then mv "$app" "$stage/previous.app"; fi
+if ! mv "$stage/Snegir.app" "$app"; then
+  if [[ ! -e "$app" && -d "$stage/previous.app" ]]; then mv "$stage/previous.app" "$app"; fi
+  stop "Installation failed. Check $stage and $apps in Finder."
+fi
+if ! open "$app"; then
+  mv "$app" "$stage/Snegir.app"
+  [[ ! -e "$stage/previous.app" ]] || mv "$stage/previous.app" "$app"
+  stop "macOS could not open Snegir. Check $stage and $apps in Finder."
+fi
+rm -rf "$stage"
 say "Done: $app"
-print "Last step: turn Snegir on in System Settings, Privacy & Security, Accessibility."
+print "Review app control in Snegir's Permissions page. For updates use Settings → Updates."

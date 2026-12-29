@@ -30,6 +30,7 @@ struct NotchShape: InsettableShape {
 }
 
 struct NotchView: View {
+    @ThemePalette private var palette
     static let openSize = CGSize(width: 620, height: 212)
     @ObservedObject var state = NotchState.shared
     @ObservedObject var music = NowPlaying.shared
@@ -39,6 +40,7 @@ struct NotchView: View {
     @ObservedObject var notices = Notices.shared
     @ObservedObject var agenda = Agenda.shared
     @Environment(\.accessibilityReduceTransparency) private var solid
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var live: NotchState.Live { state.live }
     private var wing: (left: CGFloat, right: CGFloat) { NotchState.wings(for: live) }
@@ -68,8 +70,8 @@ struct NotchView: View {
             Spacer(minLength: 0)
         }
         .frame(width: NotchController.area.width, height: NotchController.area.height, alignment: .top)
-        .animation(.spring(response: 0.32, dampingFraction: 0.84), value: live)
-        .animation(.spring(response: 0.36, dampingFraction: 0.84), value: drop)
+        .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.84), value: live)
+        .animation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.84), value: drop)
         .environment(\.colorScheme, .dark)
     }
 
@@ -78,7 +80,7 @@ struct NotchView: View {
         let shape = NotchShape(flare: big ? 12 : 6, radius: radius)
         let clear = big && store.s.glass && !solid
         return shape
-            .fill(LinearGradient(stops: [.init(color: .black, location: 0.2), .init(color: .black.opacity(clear ? (state.open ? 0.34 : 0.62) : 1), location: 1)], startPoint: .top, endPoint: .bottom))
+            .fill(LinearGradient(stops: [.init(color: .black, location: 0.2), .init(color: (big ? Look.night : .black).opacity(clear ? (state.open ? 0.50 : 0.75) : 1), location: 1)], startPoint: .top, endPoint: .bottom))
             .background {
                 if clear {
                     if #available(macOS 26, *) { Color.clear.glassEffect(.regular.tint(.black.opacity(0.3)), in: shape) } else { shape.fill(.ultraThinMaterial) }
@@ -91,12 +93,12 @@ struct NotchView: View {
             Group {
                 switch live {
                 case .flash: Image(systemName: state.flash?.icon ?? "").foregroundStyle(.white)
-                case .timer: Image(systemName: timer.paused == nil ? "timer" : "pause.fill").foregroundStyle(Look.pearl)
-                case .meeting: Image(systemName: "calendar").foregroundStyle(Look.pearl)
+                case .timer: Image(systemName: timer.paused == nil ? "timer" : "pause.fill").foregroundStyle(palette[.playback].mark)
+                case .meeting: Image(systemName: "calendar").foregroundStyle(palette[.island].mark)
                 case .music:
                     if let i = music.art { Image(nsImage: i).resizable().scaledToFill().frame(width: 20, height: 20).clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous)) } else if let i = music.icon { Image(nsImage: i).resizable().frame(width: 20, height: 20) } else { Image(systemName: "music.note") }
                 case .notice: if let n = notices.fresh { NoticeIcon(app: n.app, size: 20) }
-                case .awake: Image(systemName: "cup.and.saucer.fill").foregroundStyle(Look.pearl)
+                case .awake: Image(systemName: "cup.and.saucer.fill").foregroundStyle(palette[.island].mark)
                 case .none: EmptyView()
                 }
             }
@@ -112,8 +114,12 @@ struct NotchView: View {
                         Text(state.flash?.text ?? "").lineLimit(1).minimumScaleFactor(0.7).padding(.trailing, 8)
                     }
                 case .timer:
-                    TimelineView(.periodic(from: .now, by: 1)) { c in
-                        Text(Countdown.text(timer.remaining(c.date))).monospacedDigit()
+                    if let paused = timer.paused {
+                        Text(Countdown.text(paused)).foregroundStyle(palette[.playback].mark).monospacedDigit()
+                    } else {
+                        TimelineView(.periodic(from: .now, by: 1)) { c in
+                            Text(Countdown.text(timer.remaining(c.date))).monospacedDigit()
+                        }
                     }
                 case .meeting:
                     if let m = agenda.soon { TimelineView(.periodic(from: m.start.addingTimeInterval(-Agenda.notice), by: 60)) { c in Text(tr("\(Agenda.minutes(to: m, now: c.date)) мин")).monospacedDigit() } }
@@ -138,25 +144,26 @@ struct NotchView: View {
 
 /// Four dancing bars. The system animates them by itself, so they cost this program nothing.
 private struct Bars: View {
+    @ThemePalette private var palette
     @Environment(\.accessibilityReduceMotion) private var still
-    var body: some View { Dance(still: still).frame(width: 18, height: 14) }
+    var body: some View { Dance(still: still, color: palette[.playback].visible).frame(width: 18, height: 14) }
 
     private struct Dance: NSViewRepresentable {
         var still: Bool
+        var color: TintRGB
         func makeNSView(context: Context) -> BarsView { BarsView(still: still) }
-        func updateNSView(_ v: BarsView, context: Context) {}
+        func updateNSView(_ v: BarsView, context: Context) { v.still = still; v.tint(color) }
     }
 
     private final class BarsView: NSView {
         private let bars = (0..<4).map { _ in CALayer() }
-        private let still: Bool
+        var still: Bool { didSet { if still != oldValue { refresh() } } }
 
         init(still: Bool) {
             self.still = still
             super.init(frame: CGRect(x: 0, y: 0, width: 18, height: 14))
             wantsLayer = true
             for (i, b) in bars.enumerated() {
-                b.backgroundColor = NSColor(Look.pearl).cgColor
                 b.cornerRadius = 1.5
                 b.bounds = CGRect(x: 0, y: 0, width: 3, height: 9)
                 b.position = CGPoint(x: 1.5 + Double(i) * 5, y: 7)
@@ -165,8 +172,23 @@ private struct Bars: View {
         }
         required init?(coder: NSCoder) { fatalError() }
 
+        private var last: TintRGB?
+        func tint(_ color: TintRGB) {
+            guard last != color else { return }
+            last = color
+            let ink = NSColor(color.color)
+            for (i, bar) in bars.enumerated() {
+                bar.backgroundColor = ink.withAlphaComponent(i % 2 == 0 ? 1 : 0.91).cgColor
+            }
+        }
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            refresh()
+        }
+
+        private func refresh() {
+            bars.forEach { $0.removeAnimation(forKey: "dance") }
             guard window != nil, !still else { return }
             for (i, b) in bars.enumerated() {
                 let a = CABasicAnimation(keyPath: "bounds.size.height")
@@ -185,6 +207,7 @@ private struct Bars: View {
 }
 
 private struct OpenNotch: View {
+    @ThemePalette private var palette
     @ObservedObject var state = NotchState.shared
     @ObservedObject var battery = Battery.shared
     @ObservedObject var awake = Awake.shared
@@ -192,28 +215,42 @@ private struct OpenNotch: View {
     @ObservedObject var notices = Notices.shared
 
     private var tabs: [NotchTab] { NotchTab.visible(store.s) }
-    private var selected: NotchTab { tabs.contains(state.tab) ? state.tab : .home }
+    private var selected: NotchTab { NotchTab.clamped(state.tab, for: store.s) }
+    // Reserve the physical camera cutout, including wider future displays.
+    private var buttonSize: CGFloat {
+        let available = (NotchView.openSize.width - state.size.width) / 2 - 18
+        return min(28, max(21, floor((available - 15) / 6)))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 ForEach(tabs, id: \.self) { t in
                     Button { state.tab = t } label: { Image(systemName: t.icon) }
-                        .buttonStyle(SquareButton(on: selected == t, size: 28))
+                        .buttonStyle(SquareButton(on: selected == t, size: buttonSize))
                         .accessibilityAddTraits(selected == t ? .isSelected : [])
-                        .overlay(alignment: .topTrailing) { if t == .notices, notices.unread > 0 { Circle().fill(Look.pearl).frame(width: 7, height: 7).offset(x: 1, y: -1) } }
+                        .overlay(alignment: .topTrailing) { if t == .notices, notices.unread > 0 { Circle().fill(palette[.island].mark).frame(width: 7, height: 7).offset(x: 1, y: -1) } }
                         .help(t.title).accessibilityLabel(t == .notices && notices.unread > 0 ? tr("\(t.title), новых: \(notices.unread)") : t.title)
                 }
                 Spacer()
-                if let p = battery.percent {
+                if let p = battery.percent, state.size.width <= 260 {
                     HStack(spacing: 4) { Text("\(p) %").monospacedDigit(); Image(systemName: battery.icon) }
                         .font(.system(size: 12, weight: .medium)).foregroundStyle(Look.fog)
                         .fixedSize()
                 }
+                Button { state.pinned.toggle() } label: {
+                    Image(systemName: state.pinned ? "pin.fill" : "pin")
+                }.buttonStyle(SquareButton(on: state.pinned, size: buttonSize))
+                    .help(state.pinned ? tr("Открепить остров") : tr("Закрепить остров"))
+                    .accessibilityLabel(state.pinned ? tr("Открепить остров") : tr("Закрепить остров"))
+                    .accessibilityAddTraits(state.pinned ? .isSelected : [])
                 Button { awake.toggle() } label: { Image(systemName: "cup.and.saucer.fill") }
-                    .buttonStyle(SquareButton(on: awake.on, size: 28)).help(tr("Не давать Mac уснуть")).accessibilityLabel(tr("Не давать Mac уснуть"))
-                Button { state.close(); AppDelegate.shared?.openSettings() } label: { Image(systemName: "gearshape.fill") }
-                    .buttonStyle(SquareButton(size: 28)).help(tr("Настройки")).accessibilityLabel(tr("Настройки"))
+                    .buttonStyle(SquareButton(on: awake.on, size: buttonSize)).help(tr("Не давать Mac уснуть")).accessibilityLabel(tr("Не давать Mac уснуть"))
+                Button { state.close(); Router.shared.page = .notch; AppDelegate.shared?.openSettings() } label: {
+                    Image(systemName: "gearshape.fill")
+                }.buttonStyle(SquareButton(size: buttonSize)).help(tr("Настройки")).accessibilityLabel(tr("Настройки"))
+                Button { state.close() } label: { Image(systemName: "xmark") }
+                    .buttonStyle(SquareButton(size: buttonSize)).help(tr("Свернуть остров")).accessibilityLabel(tr("Свернуть остров"))
             }
             .padding(.horizontal, 14)
             .frame(height: max(34, state.size.height + 2))

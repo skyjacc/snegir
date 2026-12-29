@@ -44,7 +44,7 @@ final class NowPlaying: ObservableObject {
     private var process: Process?
     private var input: FileHandle?
     /// Whether the helper can order a player that is not the active one.
-    private(set) var able = false
+    @Published private(set) var able = false
     var waiting: Bool { !asked.isEmpty }
     private var asked: [Int: (order: Order, done: (Bool) -> Void)] = [:]
     private var buffer = Data()
@@ -123,7 +123,7 @@ final class NowPlaying: ObservableObject {
         p.standardInput = orders // the helper ends when this closes, also when Snegir is killed
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
-        pipe.fileHandleForReading.readabilityHandler = { h in
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
             let d = h.availableData
             if d.isEmpty { h.readabilityHandler = nil; return }
             DispatchQueue.main.async { [weak self] in
@@ -131,7 +131,7 @@ final class NowPlaying: ObservableObject {
                 Journal.time("players.read") { self.feed(d) }
             }
         }
-        p.terminationHandler = { _ in
+        p.terminationHandler = { [weak self] _ in
             let early = Date().timeIntervalSince(began) < 5
             Journal.note("players", "the helper has ended\(early ? " at once" : "")")
             DispatchQueue.main.async { [weak self] in
@@ -159,7 +159,8 @@ final class NowPlaying: ObservableObject {
 
     private func disconnect() {
         session &+= 1
-        process = nil; input = nil; able = false
+        process = nil; input = nil
+        if able { able = false }
         for order in asked.values { order.done(false) }
         asked.removeAll()
         buffer.removeAll()
@@ -177,21 +178,60 @@ final class NowPlaying: ObservableObject {
 
     private struct Cover: Decodable { var id: Int; var title: String; var art: Data }
     private struct Answer: Decodable { var id: Int; var sent: Bool }
-    private struct Hello: Decodable { var able: Bool }
+    /// A malformed control response must never be interpreted as a new track.
+    private enum Message: Decodable {
+        case cover(Cover), reply(Answer), able(Bool), track(Track)
+        private enum CodingKeys: String, CodingKey { case art, sent, able }
+
+        init(from decoder: Decoder) throws {
+            let keys = try decoder.container(keyedBy: CodingKeys.self)
+            if keys.contains(.art) {
+                self = .cover(try Cover(from: decoder))
+            } else if keys.contains(.sent) {
+                self = .reply(try Answer(from: decoder))
+            } else if keys.contains(.able) {
+                self = .able(try keys.decode(Bool.self, forKey: .able))
+            } else {
+                self = .track(try Track(from: decoder))
+            }
+        }
+    }
 
     func feed(_ d: Data) {
-        buffer.append(d)
-        while let i = buffer.firstIndex(of: 10) {
-            let line = Data(buffer[buffer.startIndex..<i]), read = JSONDecoder()
-            buffer = Data(buffer[(i + 1)...])
-            heard += 1
-            if let all = try? read.decode([Track].self, from: line) { set(all) }
-            else if let c = try? read.decode(Cover.self, from: line) { if let i = Self.small(c.art) { covers[c.id] = (c.title, i) } }
-            else if let a = try? read.decode(Answer.self, from: line) { answered(a.id, a.sent) }
-            else if let h = try? read.decode(Hello.self, from: line) { able = h.able }
-            else if let t = try? read.decode(Track.self, from: line) { set([t]) }
-            else { heard -= 1; lost += 1 }
+        // Decode complete records in place. Keep only the unfinished tail
+        // between reads, including a UTF-8 scalar split across two chunks.
+        let read = JSONDecoder()
+        var start = d.startIndex
+        while let i = d[start...].firstIndex(of: 10) {
+            let line: Data
+            if buffer.isEmpty {
+                line = d[start..<i]
+            } else {
+                buffer.append(d[start..<i])
+                line = buffer
+                buffer = Data()
+            }
+            start = d.index(after: i)
+            do {
+                // The common case is a list. Ignore JSON whitespace before "[".
+                if line.first(where: { $0 != 32 && $0 != 9 && $0 != 13 }) == 0x5b {
+                    set(try read.decode([Track].self, from: line))
+                } else {
+                    switch try read.decode(Message.self, from: line) {
+                    case .cover(let c):
+                        if let image = Self.small(c.art) { covers[c.id] = (c.title, image) }
+                    case .reply(let a): answered(a.id, a.sent)
+                    case .able(let value):
+                        if able != value { able = value }
+                    case .track(let t): set([t])
+                    }
+                }
+                heard += 1
+            } catch {
+                lost += 1
+            }
         }
+        if start < d.endIndex { buffer.append(d[start...]) }
     }
 
     // MARK: Orders

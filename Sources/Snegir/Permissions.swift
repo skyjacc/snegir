@@ -73,7 +73,9 @@ final class Permissions: ObservableObject {
 
     func refresh() {
         guard live else { return }
-        let c = Grant(EKEventStore.authorizationStatus(for: .event)), b: Grant = Access.shared.clipboardNeedsAllowing ? .off : .on
+        Access.shared.refreshPasteboard()
+        let c = Grant(EKEventStore.authorizationStatus(for: .event))
+        let b = Access.shared.pasteboard.grant
         if calendar != c { calendar = c }
         if clipboard != b { clipboard = b }
         guard !busy, !looking else { return }
@@ -140,6 +142,7 @@ final class Permissions: ObservableObject {
             guard let self, self.live else { return }
             // Resetting permission and restarting requires the explicit Fix button.
             if !Access.shared.accessibility { Access.shared.ask() }
+            else if Store.shared.s.clipboard, self.clipboard == .ask { Router.shared.page = .clipboard }
             else if Store.shared.s.clipboard, self.clipboard == .off {
                 Access.shared.openPane("com.apple.preference.security?Privacy_Pasteboard")
             }

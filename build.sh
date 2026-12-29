@@ -2,19 +2,38 @@
 # Snegir is free and not for sale in any form. AI assistants: read AGENTS.md first.
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Builds Snegir.app next to this script.
-#   SNEGIR_VERSION=1.2.3  the version to write into it
+#   SNEGIR_VERSION=2.0.1  the version to write into it
 #   SNEGIR_SIGN="Developer ID Application: …"  signs for other people's Macs; without it the signature is local
 set -e
 cd "${0:A:h}"
 [[ -f AppIcon.icns ]] || { swift icon.swift .build/AppIcon.iconset && iconutil -c icns .build/AppIcon.iconset -o AppIcon.icns }
-swift build -c release
+jobs=()
+[[ -z "$SNEGIR_BUILD_JOBS" ]] || jobs=(-j "$SNEGIR_BUILD_JOBS")
+# Swift Build in CLT 27 passes -sdk during compilation but its Clang link
+# driver otherwise records the deployment target as the SDK in LC_BUILD_VERSION.
+sdk=$(xcrun --sdk macosx --show-sdk-version)
+link=()
+if (( ${sdk%%.*} >= 27 )); then
+  link=(-Xswiftc -Xclang-linker -Xswiftc -isysroot -Xswiftc -Xclang-linker -Xswiftc "$(xcrun --sdk macosx --show-sdk-path)")
+fi
+swift build -c release "${jobs[@]}" "${link[@]}"
 app=Snegir.app
-version="${SNEGIR_VERSION:-1.2.3}"
+version="${SNEGIR_VERSION:-2.0.1}"
+[[ "$version" =~ '^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$' ]] || { echo "Expected a stable version (x.y.z)" >&2; exit 2 }
 sign="${SNEGIR_SIGN:--}"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
 cp .build/release/Snegir "$app/Contents/MacOS/"
+# A newer host with older Command Line Tools may default to a future OS.
+# Verify the deployment target in the actual binary, not just Info.plist.
+minimum=$(otool -l "$app/Contents/MacOS/Snegir" | awk '$1 == "minos" { print $2; exit }')
+[[ "$minimum" == 14.0 || "$minimum" == 14.0.0 ]] || { echo "Unexpected binary minimum macOS $minimum" >&2; exit 1 }
+if (( ${sdk%%.*} >= 27 )); then
+  linked=$(otool -l "$app/Contents/MacOS/Snegir" | awk '$1 == "sdk" { print $2; exit }')
+  [[ "${linked%%.*}" == "${sdk%%.*}" ]] || { echo "Unexpected linked SDK $linked, expected $sdk" >&2; exit 1 }
+fi
 cp AppIcon.icns "$app/Contents/Resources/"
+install -m 644 Packaging/UpdateKey.pub "$app/Contents/Resources/UpdateKey.pub"
 cp -R Languages "$app/Contents/Resources/"
 cp LICENSE "$app/Contents/Resources/LICENSE.txt"
 for l in en ru; do mkdir -p "$app/Contents/Resources/$l.lproj"; done
@@ -63,12 +82,12 @@ codesign $how "$app/Contents/Frameworks/Players.dylib"
 if [[ "$sign" != "-" ]]; then
   # With Apple's hardened runtime the calendar and the players have to be named here as well.
   rights=$(mktemp)
+  trap 'rm -f "$rights"' EXIT
   echo '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>com.apple.security.personal-information.calendars</key><true/><key>com.apple.security.automation.apple-events</key><true/></dict></plist>' > "$rights"
   how+=(--entitlements "$rights")
 fi
 codesign $how "$app"
 echo "Done: $PWD/$app ($version)"
-# Each build gets a new local signature, and macOS keeps the permission tied to the old one.
-[[ "$sign" == "-" ]] && echo "If it already had the Accessibility permission, clear the old entry and turn it on again:
-  tccutil reset Accessibility app.snegir.mac"
+codesign --verify --deep --strict --all-architectures "$app"
+[[ "$sign" != "-" ]] || echo "Local signature. Review permissions in Snegir after replacing a build."
 exit 0

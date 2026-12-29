@@ -277,8 +277,10 @@ struct Settings: Codable {
     var pad = true, notch = true, windows = true, clipboard = true
     var needsInput: Bool { pad || windows || (clipboard && (doubleCommand || copyScreenshots)) || levelKeys }
     var glass = true
+    var colors = ColorPreferences()
     var language = "auto"
     var levelKeys = true
+    var automaticUpdates = true
     var journal = false                 // for whoever works on Snegir
 
     var trigger: Trigger = .rightCommand
@@ -288,6 +290,7 @@ struct Settings: Codable {
     var shapes: [Shape] = []            // shapes the user has taught
 
     var notchHover = true
+    var notchHoverMilliseconds = 90
     var notchLive = true
     var notices = true
     var noticeText = true               // the notch comes down by itself to show the text
@@ -303,13 +306,48 @@ struct Settings: Codable {
     var doubleCommand = true
     var copyScreenshots = true
     var historyLimit = 200
+    var historyPause: HistoryPause?
     var readImages = true
+}
+
+/// Settings that require restarting a service or refreshing registered shortcuts.
+/// Notes, shelf contents and appearance are observed directly by their views.
+struct RuntimeSettings: Equatable {
+    let input: Gate.Rules
+    let hotkeys: [Snap: KeyCombo]
+    let notch, clipboard, levelKeys, journal, notices, calendar, readImages: Bool
+    let language: String
+
+    init(_ s: Settings) {
+        input = Gate.Rules(s)
+        hotkeys = s.windows ? s.hotkeys : [:]
+        notch = s.notch
+        clipboard = s.clipboard
+        levelKeys = s.levelKeys
+        journal = s.journal
+        notices = s.notices
+        calendar = s.notch && s.calendar
+        readImages = s.clipboard && s.readImages
+        language = s.language
+    }
+}
+
+struct HistoryPause: Codable, Equatable {
+    /// A pause without a deadline lasts until the user explicitly resumes.
+    var until: Date?
+    func expired(at now: Date) -> Bool { until.map { $0 <= now } ?? false }
 }
 
 final class Store: ObservableObject {
     static let shared = Store()
 
-    @Published var s: Settings { didSet { if s.language != oldValue.language { Language.use(s.language) }; scheduleSave() } }
+    @Published var s: Settings {
+        didSet {
+            if s.language != oldValue.language { Language.use(s.language) }
+            if s.colors != oldValue.colors { Colors.shared.apply(s.colors) }
+            scheduleSave()
+        }
+    }
     var onChange: (() -> Void)?
 
     static let folder: URL = {
@@ -323,6 +361,7 @@ final class Store: ObservableObject {
 
     private let file = Store.folder.appendingPathComponent("settings.json")
     private var pending: DispatchWorkItem?
+    private var applied: RuntimeSettings?
 
     private init() {
         if let data = try? Data(contentsOf: file) {
@@ -338,6 +377,8 @@ final class Store: ObservableObject {
         } else {
             s = Settings()
         }
+        applied = RuntimeSettings(s)
+        if s.colors.mode != .mono { Colors.shared.apply(s.colors) }
         Language.use(ProcessInfo.processInfo.environment["SNEGIR_LANG"] ?? s.language)
     }
 
@@ -355,7 +396,15 @@ final class Store: ObservableObject {
 
     private func scheduleSave() {
         pending?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.save(); self?.onChange?() }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pending = nil
+            self.save()
+            let next = RuntimeSettings(self.s)
+            guard next != self.applied else { return }
+            self.applied = next
+            self.onChange?()
+        }
         pending = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }

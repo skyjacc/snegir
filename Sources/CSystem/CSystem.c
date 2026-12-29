@@ -5,6 +5,28 @@
 #include <dlfcn.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach/mach.h>
+#include <ApplicationServices/ApplicationServices.h>
+
+// Keep the macOS 14 deployment target and support builds made with older SDKs.
+#if defined(__MAC_27_3) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_27_3
+CFStringRef SNTargetBundleKey(void) {
+    if (__builtin_available(macOS 27.3, *)) return kAXTrustedCheckOptionTargetBundleIdentifier;
+    return NULL;
+}
+
+CFStringRef SNAllApplications(void) {
+    if (__builtin_available(macOS 27.3, *)) return kAXTrustedCheckTargetAllApplications;
+    return NULL;
+}
+#else
+static CFStringRef SNAccessConstant(const char *name) {
+    CFStringRef const *value = dlsym(RTLD_DEFAULT, name);
+    return value ? *value : NULL;
+}
+
+CFStringRef SNTargetBundleKey(void) { return SNAccessConstant("kAXTrustedCheckOptionTargetBundleIdentifier"); }
+CFStringRef SNAllApplications(void) { return SNAccessConstant("kAXTrustedCheckTargetAllApplications"); }
+#endif
 
 typedef void *Device;
 typedef int (*FrameCallback)(Device, SNTouch *, int, double, int);

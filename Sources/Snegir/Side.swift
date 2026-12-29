@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
 import AppKit
+import Combine
 import SwiftUI
 
 /// The level as a thin upright stick with a live picture under it: the speaker gets louder, the sun gets bigger.
@@ -15,6 +16,8 @@ final class LevelView: NSView {
     private static let sheet = CGRect(x: 0, y: 0, width: 40, height: 40)
     private static let small = 0.66
 
+    private var observation: AnyCancellable?
+    private(set) var color: TintRGB?
     private let track = CALayer(), fill = CALayer(), under = CALayer(), label = CATextLayer()
     private var slider = Slider.volume, level: Float = 0, rest = 0.0
     private(set) var hot = false
@@ -75,9 +78,12 @@ final class LevelView: NSView {
 
         let look = NSImage.SymbolConfiguration(pointSize: 15, weight: .semibold).applying(.init(paletteColors: [NSColor(Look.pearl)]))
         if let i = NSImage(systemSymbolName: "speaker.fill", accessibilityDescription: nil)?.withSymbolConfiguration(look) {
-            horn.contentsScale = 3
-            horn.contents = i.layerContents(forContentsScale: 3)
+            let silhouette = CALayer()
+            silhouette.contentsScale = 3
+            silhouette.contents = i.layerContents(forContentsScale: 3)
             horn.bounds = CGRect(origin: .zero, size: i.size)
+            silhouette.frame = horn.bounds
+            horn.mask = silhouette
         }
         horn.position = middle
         speaker.addSublayer(horn)
@@ -98,8 +104,27 @@ final class LevelView: NSView {
         slash.position = middle
         slash.setAffineTransform(CGAffineTransform(rotationAngle: .pi / 4))
         speaker.addSublayer(slash)
+        observation = Colors.shared.$pair.sink { [weak self] pair in
+            self?.tint(pair.dark)
+        }
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    private func tint(_ palette: Palette) {
+        let next = palette[slider == .volume ? .volume : .brightness].visible
+        guard color != next else { return }
+        color = next
+        let ink = NSColor(next.color).cgColor
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        fill.backgroundColor = ink
+        core.backgroundColor = ink
+        for ray in rays { ray.backgroundColor = ink }
+        for wave in waves { wave.strokeColor = ink }
+        slash.backgroundColor = ink
+        horn.backgroundColor = ink
+        CATransaction.commit()
+    }
 
     /// Nothing lies behind the bar, so a tight shadow keeps it readable on white.
     private static func outline(_ l: CALayer, _ radius: CGFloat, _ strength: Float) {
@@ -185,7 +210,10 @@ final class LevelView: NSView {
     static func shine(_ v: Float) -> (disc: CGFloat, ray: CGFloat) { (3 + 3.2 * CGFloat(v), 1.5 + 3.7 * CGFloat(v)) }
 
     func set(_ s: Slider, _ v: Float, smooth: Bool = false) {
-        slider = s
+        if s != slider {
+            slider = s
+            tint(Colors.shared.pair.dark)
+        }
         level = v
         CATransaction.begin()
         CATransaction.setDisableActions(!smooth)

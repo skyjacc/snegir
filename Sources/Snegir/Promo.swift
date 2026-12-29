@@ -93,7 +93,7 @@ import SwiftUI
                   Clip(kind: .text, text: "The meeting moved to Thursday, 10:30", app: "Mail")] { store.add(c) }
         for i in 0..<3 {
             let st = ClipPanelState()
-            if let c = window(ClipPanelView(state: st, choose: {}), CGSize(width: 760, height: 480), ready: { st.index = i }) { clips.append(c) }
+            if let c = window(ClipPanelView(state: st, choose: {}), ClipPanel.size, ready: { st.index = i }) { clips.append(c) }
         }
         // A picture among the copies, found by a word that is written in it
         let name = "ticket.png"
@@ -101,7 +101,7 @@ import SwiftUI
         store.add(Clip(kind: .image, image: name, size: "1240 × 800", words: "Night train to Lapland\nPlatform 4, 21:35\nSeat 12A, window", app: "Preview"))
         let search = ClipPanelState()
         search.query = "platform"
-        found = window(ClipPanelView(state: search, choose: {}), CGSize(width: 760, height: 480))
+        found = window(ClipPanelView(state: search, choose: {}), ClipPanel.size)
         pad.levels = [.volume: 0.3, .brightness: 0.8]
         bar.dress()
         bird = NSImage(contentsOfFile: "AppIcon.icns").flatMap { i in
@@ -122,7 +122,7 @@ import SwiftUI
         put("notice", 514, 300) { still(written, area).frame(maxHeight: .infinity, alignment: .top) }
         pad.trail = circle(1); pad.finger = pad.trail.last; pad.levels = [.volume: 0.45, .brightness: 0.8]
         put("pad", 514, 350) { PadPicture(pad: pad).frame(width: 440, height: 275) }
-        put("clips", 720, 350) { still(clips.first, CGSize(width: 760, height: 480)).scaleEffect(0.68).frame(width: 517, height: 326) }
+        put("clips", 720, 350) { still(clips.first, ClipPanel.size).scaleEffect(0.61).frame(width: 517, height: 326) }
     }
 
     // MARK: Drawing

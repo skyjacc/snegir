@@ -19,14 +19,14 @@ swift build -c release
 ./build.sh && open Snegir.app      # the real app
 ```
 
-A rebuilt app loses its Accessibility permission. Press **Fix** in Snegir's settings, or run `tccutil reset Accessibility app.snegir.mac`, then turn it on again.
+A rebuilt app may need a permissions review. On macOS 27.3 or later use **System & App Protection Override** and the info button by Snegir. On older versions check **Accessibility**. Never reset a user's permissions while installing.
 
 Please keep in mind:
 
 - Texts in the code are Russian and wrapped in `tr("…")`. Add the English line to `Languages/en.strings` in the same pull request.
 - Idle must stay idle. Nothing should run on a timer when it isn't visible, and Settings, Diagnostics shows what a change costs.
 - The event taps run on their own thread and answer in microseconds. Nothing slow goes in there.
-- No network, no analytics, no dependencies.
+- Only the optional update client contacts GitHub. Keep all user data offline. No analytics or third-party runtime dependencies.
 - For a new feature, open an issue first so nobody works for nothing.
 
 ## Where things are
@@ -41,14 +41,18 @@ Please keep in mind:
 | `Agenda.swift` | Meetings from the calendar |
 | `Side.swift`, `LevelKeys.swift` | Volume and brightness bar |
 | `Windows.swift` | Snapping and dragging |
-| `Clipboard.swift`, `ClipPanel.swift`, `ClipView.swift` | Clipboard storage, transforms, shortcuts and previews |
+| `Clipboard.swift`, `HistoryWriter.swift`, `ClipPanel.swift`, `ClipView.swift` | Clipboard storage, transforms, shortcuts and previews |
 | `ScreenshotCopy.swift` | Copy a newly saved full-screen screenshot after ⌘⇧3 |
-| `Reading.swift` | Words in copied pictures |
-| `Journal.swift` | The developer's journal: load, times of functions, and the place of every freeze |
+| `Reading.swift` | Cancellable local recognition, preview states and timeout retries |
+| `Journal.swift`, `Health.swift` | Session timings, input availability, background recognition and UI freezes |
 | `Model.swift`, `Actions.swift` | Settings and what actions do |
-| `SettingsView.swift`, `TrackpadSettings.swift`, `ModuleSettings.swift` | Settings window, controls and module pages |
+| `SettingsView.swift`, `Dashboard.swift`, `Sidebar.swift`, `Look.swift`, `TrackpadSettings.swift`, `ModuleSettings.swift` | Settings window, controls and module pages |
+| `Palette.swift`, `AppearancePage.swift` | Monochrome, system accent, per-element colors, contrast and live previews |
 | `Access.swift`, `Permissions.swift`, `AccessPage.swift` | What macOS has to allow, asking for it and repairing it |
 | `Language.swift`, `Languages/` | Translations |
-| `SelfTest.swift` | Tests, screenshots, benchmarks |
+| `Updates.swift`, `UpdatesPage.swift`, `UpdateFeed.swift`, `UpdateTransfer.swift` | Scheduling, UI, signed metadata and bounded GitHub transfers |
+| `Setup.swift`, `Installation.swift`, `UpdateDisk.swift`, `Relaunch.swift` | Setup window, bundle checks, atomic replacement and launch handoff |
+| [Packaging](Packaging/RELEASE.md) | Disk image layout, project signature and release checks |
+| `SelfTest.swift`, `WorkflowSelfTest.swift` | Isolated workflow tests, screenshots and measurements |
 
 By contributing you agree that your work is released under the same terms as Snegir, [PolyForm Noncommercial 1.0.0](LICENSE): free for everyone, not for sale.

@@ -6,7 +6,7 @@ import os
 
 /// What the input thread needs to know. Everything else stays on the main thread.
 struct Gate {
-    struct Rules {
+    struct Rules: Equatable {
         var pad = false, windows = false, dragAnywhere = false, dragSnap = false
         var doubleCommand = false, copyScreenshots = false
         var trigger = Trigger.rightCommand
@@ -56,7 +56,13 @@ final class InputTap {
     let pad: PadEngine
     private(set) lazy var levelKeys = LevelKeys(side: pad.side)
     let drag = WindowDrag()
-    var running: Bool { keys != nil }
+    var installed: Bool { keys != nil || hold != nil }
+    var running: Bool {
+        guard let keys, let hold else { return false }
+        return CFMachPortIsValid(keys) && CFMachPortIsValid(hold)
+    }
+    // The hold tap is intentionally disabled until a modifier is down.
+    var listening: Bool { running && keys.map { CGEvent.tapIsEnabled(tap: $0) } == true }
 
     // Used on the input thread only
     private var commandDown = 0.0, commandClean = false, lastTap = 0.0
@@ -121,8 +127,8 @@ final class InputTap {
     }
 
     func start() -> Bool {
-        if keys != nil { return true }
-        guard AXIsProcessTrusted() else { return false }
+        if installed { return running }
+        guard Access.shared.accessibility else { return false }
         mouse = make([.leftMouseDown, .leftMouseDragged, .leftMouseUp], .listenOnly, Self.looking)
         keys = make([.flagsChanged], CGPreflightListenEventAccess() ? .listenOnly : .defaultTap, Self.looking)
         // Made last, so it sees events first.

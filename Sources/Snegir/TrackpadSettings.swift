@@ -95,8 +95,8 @@ struct KeyRecorder: View {
     var combo: KeyCombo?
     var needsModifier = true
     var done: (KeyCombo) -> Void
-    @State private var monitor: Any?
-    @State private var owner = UUID()
+    @ViewState private var monitor: Any?
+    @ViewState private var owner = UUID()
     @ObservedObject private var hotkeys = Hotkeys.shared
 
     var body: some View {
@@ -133,10 +133,10 @@ struct KeyRecorder: View {
 
 struct PadPage: View {
     @ObservedObject var store = Store.shared
-    @State private var preview = PadState() // not observed here: only the picture follows the finger
-    @State private var chosen = Store.shared.s.layouts.first?.id
-    @State private var zone: Zone = .button(1)
-    @State private var teaching = false
+    @ViewState private var preview = PadState() // not observed here: only the picture follows the finger
+    @ViewState private var chosen = Store.shared.s.layouts.first?.id
+    @ViewState private var zone: Zone = .button(1)
+    @ViewState private var teaching = false
 
     private var index: Int { store.s.layouts.firstIndex { $0.id == chosen } ?? 0 }
     private var layout: Binding<Layout> { Binding(get: { store.s.layouts[index] }, set: { store.s.layouts[index] = $0 }) }
@@ -261,6 +261,7 @@ struct PadPage: View {
 }
 
 struct ShapePicture: View {
+    @ThemePalette private var palette
     var points: [CGPoint]
     var body: some View {
         GeometryReader { g in
@@ -268,18 +269,19 @@ struct ShapePicture: View {
             let x0 = xs.min() ?? 0, y0 = ys.min() ?? 0, w = (xs.max() ?? 1) - x0, h = (ys.max() ?? 1) - y0
             let k = min(g.size.width, g.size.height) * 0.72 / max(w, h, 0.001)
             let q = points.map { CGPoint(x: g.size.width / 2 + ($0.x - x0 - w / 2) * k, y: g.size.height / 2 - ($0.y - y0 - h / 2) * k) }
-            Path { $0.addLines(q) }.stroke(Look.accent, style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
+            Path { $0.addLines(q) }.stroke(palette[.navigation].mark, style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
             if let f = q.first { Circle().fill(.primary).frame(width: 6, height: 6).position(f) }
         }
     }
 }
 
 private struct TeachSheet: View {
+    @ThemePalette private var palette
     @Environment(\.dismiss) private var dismiss
-    @State private var name = ""
-    @State private var samples: [[CGPoint]] = []
-    @State private var stroke: [CGPoint] = []
-    @State private var problem: String?
+    @ViewState private var name = ""
+    @ViewState private var samples: [[CGPoint]] = []
+    @ViewState private var stroke: [CGPoint] = []
+    @ViewState private var problem: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -288,11 +290,11 @@ private struct TeachSheet: View {
             RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Look.night)
                 .overlay {
                     ForEach(Array(samples.enumerated()), id: \.offset) { _, s in Path { $0.addLines(s.map { CGPoint(x: $0.x, y: -$0.y) }) }.stroke(Look.fog.opacity(0.35), lineWidth: 5) }
-                    Path { $0.addLines(stroke) }.stroke(Look.pearl, style: StrokeStyle(lineWidth: 7, lineCap: .round, lineJoin: .round))
+                    Path { $0.addLines(stroke) }.stroke(palette[.trackpad].mark, style: StrokeStyle(lineWidth: 7, lineCap: .round, lineJoin: .round))
                 }
                 .frame(width: 440, height: 275).clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .gesture(DragGesture(minimumDistance: 0).onChanged { stroke.append($0.location) }.onEnded { _ in add() })
-            if let problem { Text(problem).font(.system(size: 13)).foregroundStyle(Look.accent) }
+            if let problem { Text(problem).font(.system(size: 13)).foregroundStyle(palette[.navigation].mark) }
             HStack {
                 TextField(tr("Имя"), text: $name).textFieldStyle(.roundedBorder).frame(width: 180)
                 Spacer()
@@ -304,7 +306,7 @@ private struct TeachSheet: View {
                 }.keyboardShortcut(.defaultAction).disabled(samples.count < 3)
             }
         }
-        .padding(24).frame(width: 488).tint(Look.tint)
+        .padding(24).frame(width: 488).tint(palette.mode == .mono ? Look.tint : palette[.navigation].mark)
     }
 
     private func add() {
@@ -320,6 +322,7 @@ private struct TeachSheet: View {
 }
 
 private struct ProbeRow: View {
+    @ThemePalette private var palette
     @ObservedObject var probe = Probe.shared
     @ObservedObject var store = Store.shared
     @ObservedObject var access = Access.shared
@@ -334,12 +337,12 @@ private struct ProbeRow: View {
         .onDisappear { probe.touch(nil); probe.watching = false }
     }
     private var hint: String {
-        if !access.accessibility { return tr("Сначала включи «Универсальный доступ».") }
+        if !access.accessibility { return Access.appControls ? tr("Для глобальных жестов нужен общий доступ к управлению Mac.") : tr("Сначала включи «Универсальный доступ».") }
         if probe.otherSide { return tr("Это клавиша с другой стороны. Нужна: \(store.s.trigger.title).") }
         if probe.down, probe.touching { return tr("Всё работает: рисуй, веди по краю, нажимай кнопки.") }
         return probe.down ? tr("Клавиша видна. Теперь коснись трекпада одним пальцем.") : tr("Зажми клавишу «\(store.s.trigger.title)» и коснись трекпада.")
     }
     private func light(_ t: String, _ on: Bool) -> some View {
-        HStack(spacing: 6) { Image(systemName: on ? "checkmark.circle.fill" : "circle").foregroundStyle(on ? Look.accent : .secondary); Text(t) }
+        HStack(spacing: 6) { Image(systemName: on ? "checkmark.circle.fill" : "circle").foregroundStyle(on ? palette[.navigation].mark : .secondary); Text(t) }
     }
 }

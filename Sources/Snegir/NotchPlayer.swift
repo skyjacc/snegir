@@ -67,7 +67,8 @@ struct HomeTab: View {
                     .frame(maxHeight: CGFloat(min(3, music.players.count)) * (PlayerRow.height + 8) - 8)
                     .frame(maxWidth: .infinity)
             } else { single }
-            TodayColumn()
+            TodayColumn().padding(.horizontal, 10).frame(maxHeight: .infinity)
+                .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Look.slate.opacity(0.6)))
         }
     }
 
@@ -77,7 +78,7 @@ struct HomeTab: View {
             Text(music.track?.title ?? tr("Ничего не играет")).font(.system(size: 17, weight: .semibold)).lineLimit(1)
             Text(music.track.map { $0.artist ?? "" } ?? tr("Включи музыку или видео")).font(.system(size: 13)).foregroundStyle(Look.fog).lineLimit(1)
             if let t = music.track, let d = t.duration, d > 0 {
-                TimelineView(.periodic(from: .now, by: 1)) { c in
+                TimelineView(.periodic(from: .now, by: t.playing ? 1 : 3600)) { c in
                     HStack(spacing: 8) {
                         Text(Countdown.text(t.elapsed(at: c.date)))
                         Progress(part: t.elapsed(at: c.date) / d).frame(height: 5)
@@ -93,10 +94,11 @@ struct HomeTab: View {
 }
 
 private struct Progress: View {
+    @ThemePalette private var palette
     var part: Double
     var body: some View {
         GeometryReader { g in
-            Capsule().fill(Look.slate).overlay(alignment: .leading) { Capsule().fill(Look.pearl).frame(width: g.size.width * min(1, max(0, part))) }
+            Capsule().fill(Look.slate).overlay(alignment: .leading) { Capsule().fill(palette[.playback].mark).frame(width: g.size.width * min(1, max(0, part))) }
         }
     }
 }
@@ -114,7 +116,8 @@ private struct PlayerCover: View {
                     .overlay(alignment: .bottomTrailing) {
                         if let app = music.icon(t) { Image(nsImage: app).resizable().frame(width: size < 60 ? 20 : 30, height: size < 60 ? 20 : 30).offset(x: size < 60 ? 5 : 7, y: size < 60 ? 3 : 7) }
                     }
-            } else if let t = track, let i = music.icon(t) { Image(nsImage: i).resizable() } else {
+            } else if let t = track, let i = music.icon(t) { Image(nsImage: i).resizable() }
+            else {
                 RoundedRectangle(cornerRadius: size * 0.19, style: .continuous).fill(Look.slate)
                     .overlay(Image(systemName: "music.note").font(.system(size: size / 3)).foregroundStyle(Look.fog))
             }
@@ -124,11 +127,12 @@ private struct PlayerCover: View {
 }
 
 private struct PlayerButtons: View {
+    @ObservedObject private var music = NowPlaying.shared
     var track: Track?
     var size: CGFloat
     var body: some View {
         HStack(spacing: size > 30 ? 8 : 5) {
-            if let t = track, !NowPlaying.shared.obeys(t) {
+            if let t = track, !music.obeys(t) {
                 Button { NowPlaying.shared.show(t) } label: { Image(systemName: "arrow.up.forward.app") }
                     .help(tr("macOS даёт управлять этой программой, только когда она играла последней. Кнопка откроет её.")).accessibilityLabel(tr("Открыть программу"))
             } else {
@@ -140,7 +144,7 @@ private struct PlayerButtons: View {
         .buttonStyle(SquareButton(size: size))
     }
     private func button(_ icon: String, _ o: Order, _ can: Bool?) -> some View {
-        Button { if let track { NowPlaying.shared.order(o, track) } else { Run.act(.sys(o.key)) } } label: { Image(systemName: icon).opacity(can == false ? 0.3 : 1) }.disabled(can == false)
+        Button { if let track { NowPlaying.shared.order(o, track) } else { Run.act(.sys(o.key)) } } label: { Image(systemName: icon).opacity(can == false ? 0.3 : 1) }.buttonStyle(SquareButton(on: o == .toggle, size: size)).disabled(can == false)
     }
 }
 

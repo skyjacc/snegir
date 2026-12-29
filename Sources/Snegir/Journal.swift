@@ -11,9 +11,14 @@ import os
 final class Journal {
     static let shared = Journal()
 
-    struct Count { var times = 0, failed = 0, total = 0.0, worst = 0.0 }
+    static let pictureText = "clip.words"
+    struct Count {
+        var times = 0, failed = 0, total = 0.0, worst = 0.0, last = 0.0
+        var average: Double { total / Double(max(1, times)) }
+    }
     struct Freeze { var date: Date, seconds: Double, ours: Bool, place: String }
     struct Sums {
+        let started = ProcessInfo.processInfo.systemUptime
         var since = Date(), counts: [String: Count] = [:]
         private(set) var freezes: [Freeze] = []
         private(set) var freezeCount = 0, ownFreezeCount = 0
@@ -55,7 +60,7 @@ final class Journal {
         let unfinished = queue.sync { () -> Bool in open(Date()); return Self.last(of: day).map { !$0.contains(" stop ") } ?? false }
         let i = ProcessInfo.processInfo, v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
         if unfinished { Self.note("crash?", "the last run did not end by itself: see the lines above") }
-        Self.note("start", "Snegir \(v), macOS \(i.operatingSystemVersionString), \(i.activeProcessorCount) cores, accessibility \(AXIsProcessTrusted() ? "on" : "off")")
+        Self.note("start", "Snegir \(v), macOS \(i.operatingSystemVersionString), \(i.activeProcessorCount) cores, accessibility \(Access.shared.control.scope.rawValue)")
         Health.listen(true, for: .journal)
         let me = pthread_self(), top = UInt(bitPattern: pthread_get_stackaddr_np(me)), low = top - UInt(pthread_get_stacksize_np(me)), main = pthread_mach_thread_np(me)
         let t = Thread { [weak self] in self?.watch(main, low, top) }
@@ -84,14 +89,18 @@ final class Journal {
     }
 
     /// Counts how long something took. Slow ones and failures also get a line of their own.
-    static func took(_ what: String, _ seconds: Double, ok: Bool = true, slow: Double = 0.1) {
+    static func took(_ what: String, _ seconds: Double, ok: Bool = true, slow: Double = 0.1, started: Double? = nil) {
         guard running else { return }
-        sums.withLock { s in
+        // OCR and other asynchronous operations can outlive a stop and restart.
+        guard sums.withLock({ s -> Bool in
+            if let started, started < s.started { return false }
             var c = s.counts[what] ?? Count()
             c.times += 1; c.total += seconds; c.worst = max(c.worst, seconds)
             if !ok { c.failed += 1 }
+            c.last = seconds
             s.counts[what] = c
-        }
+            return true
+        }) else { return }
         if !ok || seconds >= slow { note(ok ? "slow" : "failed", "\(what) \(ms(seconds))\(Thread.isMainThread ? " on the main thread" : "")") }
     }
 
@@ -110,7 +119,7 @@ final class Journal {
     static func time<T>(_ what: String, slow: Double = 0.1, _ f: () -> T) -> T {
         guard running else { return f() }
         let t = ProcessInfo.processInfo.systemUptime
-        defer { took(what, ProcessInfo.processInfo.systemUptime - t, slow: slow) }
+        defer { took(what, ProcessInfo.processInfo.systemUptime - t, slow: slow, started: t) }
         return f()
     }
 
@@ -118,7 +127,7 @@ final class Journal {
     static func began(_ what: String, slow: Double = 1) -> (Bool) -> Void {
         guard running else { return { _ in } }
         let t = ProcessInfo.processInfo.systemUptime
-        return { ok in took(what, ProcessInfo.processInfo.systemUptime - t, ok: ok, slow: slow) }
+        return { ok in took(what, ProcessInfo.processInfo.systemUptime - t, ok: ok, slow: slow, started: t) }
     }
 
     static func ms(_ s: Double) -> String { s < 1 ? String(format: "%.0f ms", s * 1000) : String(format: "%.2f s", s) }
@@ -171,7 +180,9 @@ final class Journal {
             var wait = Self.patience
             while answer.wait(timeout: .now() + wait) == .timedOut {
                 guard !Thread.current.isCancelled else { return }
-                if found.isEmpty { context = Self.after() }
+                // If the main queue was already behind when sampling began,
+                // the first useful step may arrive during the same stall.
+                if context.isEmpty { context = Self.after() }
                 if found.count < 40 { found.append(Self.stack(main, low, top)) }
                 if found.count == 40 { Self.note("freeze", "still going on after \(Self.ms(up() - asked)): \(Self.place(found).text)"); found.append([]) }
                 wait = 0.1
@@ -219,7 +230,11 @@ final class Journal {
     /// One line for everything that was counted, the slowest first.
     static func table(_ session: Sums) -> [String] {
         session.counts.sorted { $0.value.worst > $1.value.worst }.map { k, c in
-            "\(k): \(c.times) times, usually \(ms(c.total / Double(c.times))), worst \(ms(c.worst))\(c.failed > 0 ? ", failed \(c.failed)" : "")"
+            var line = "\(k): \(c.times) \(c.times == 1 ? "time" : "times"), average \(ms(c.average)), worst \(ms(c.worst))"
+            if c.times > 1 { line += ", last \(ms(c.last))" }
+            if c.failed > 0 { line += ", failed \(c.failed)" }
+            if k == pictureText { line += " (background OCR)" }
+            return line
         }
     }
 

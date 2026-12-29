@@ -17,9 +17,21 @@ final class Countdown: ObservableObject {
     func remaining(_ now: Date = Date()) -> Double { paused ?? max(0, end?.timeIntervalSince(now) ?? 0) }
 
     func start(_ m: Int) {
-        minutes = m
-        total = Double(m) * 60
+        minutes = min(180, max(1, m))
+        total = Double(minutes) * 60
         run(total)
+    }
+
+    var extensionMinutes: Int { active ? min(5, max(0, 180 - minutes)) : 0 }
+
+    func extend(by extra: Int) {
+        guard active, extra > 0, minutes < 180 else { return }
+        let added = min(180 - minutes, extra)
+        let seconds = Double(added) * 60
+        minutes += added
+        total += seconds
+        if let paused { self.paused = paused + seconds }
+        else { run(remaining() + seconds) }
     }
 
     private func run(_ seconds: Double) {

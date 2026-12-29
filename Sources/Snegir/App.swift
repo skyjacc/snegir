@@ -18,7 +18,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var touching = false
     private var timer: Timer?
 
+    private var started = false
+
     func applicationDidFinishLaunching(_ n: Notification) {
+        if CommandLine.arguments.contains(Relaunch.argument) {
+            Task { @MainActor in
+                guard await Relaunch.waitForPrevious() else { exit(1) }
+                start()
+                Router.shared.page = Access.shared.accessibility ? .updates : .access
+                openSettings()
+            }
+        } else {
+            start()
+        }
+    }
+
+    @MainActor private func start() {
+        started = true
         AppDelegate.shared = self
         _ = Store.shared // sets the language
         Journal.shared.check(Store.shared.s.journal)
@@ -27,33 +43,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.25)
         Run.openClipboard = { [weak self] in self?.clips.toggle() }
         Run.screenshot = { time in
-            guard Store.shared.s.clipboard, Store.shared.s.copyScreenshots, let folder = ScreenshotCopy.destination else { return }
-            ScreenshotCopy.shared.begin(in: folder, at: time)
+            guard Store.shared.s.clipboard, Store.shared.s.copyScreenshots, !ClipStore.shared.paused,
+                  ControlAccess.current.scope == .system else { return }
+            ScreenshotCopy.shared.trigger(in: ScreenshotCopy.destination, at: time)
         }
-        makeMenus()
-        apply()
+        Journal.time("start.statusMenu") { makeMenus() }
+        Journal.time("start.modules") { apply() }
         Store.shared.onChange = { [weak self] in self?.apply() }
 
         // The permission can be granted or withdrawn at any time.
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.checkAccess() }
+        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in AppDelegate.shared?.checkAccess(prepare: true) }
         let center = NotificationCenter.default
-        center.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in self?.notch.place(); LevelKeys.check() }
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+        center.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { _ in AppDelegate.shared?.notch.place(); LevelKeys.check() }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
             Journal.note("wake")
+            ClipStore.shared.resumeIfNeeded()
+            Task { @MainActor in Updates.shared.schedule() }
             // Trackpads go quiet after sleep until they are opened again.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.touching = false; self?.apply() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                AppDelegate.shared?.touching = false
+                AppDelegate.shared?.apply()
+            }
         }
 
         let first = "launchedBefore"
-        if !UserDefaults.standard.bool(forKey: first) || !AXIsProcessTrusted() {
-            UserDefaults.standard.set(true, forKey: first)
-            Router.shared.page = .access
-            openSettings()
+        let welcome = !UserDefaults.standard.bool(forKey: first)
+        if welcome { UserDefaults.standard.set(true, forKey: first) }
+        // The user may have granted control of only selected apps.
+        if welcome || (!Access.appControls && !Access.shared.accessibility) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.window == nil else { return }
+                Router.shared.page = .access
+                self.openSettings()
+            }
         }
         Access.shared.goOn()
+        Updates.shared.start()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        AppReplacement.switching ? .terminateCancel : .terminateNow
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        guard started else { return }
+        Updates.shared.cancel()
         Notices.shared.watcher.stop()
         tap.stop()
         pad.stopTouches()
@@ -64,28 +98,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         Journal.shared.stop()
     }
 
-    func applicationShouldHandleReopen(_ s: NSApplication, hasVisibleWindows: Bool) -> Bool { openSettings(); return false }
+    func applicationShouldHandleReopen(_ s: NSApplication, hasVisibleWindows: Bool) -> Bool { if started { openSettings() }; return false }
 
-    private func checkAccess() {
-        let ok = AXIsProcessTrusted()
-        if Access.shared.accessibility != ok { Access.shared.accessibility = ok; Journal.note("access", ok ? "on" : "off") }
-        if ok { Access.shared.granted() }
+    func checkAccess(prepare: Bool = false, retry: Bool = false) {
+        guard started else { return }
+        let control = ControlAccess.current
+        if Access.shared.control != control {
+            Access.shared.control = control
+            Journal.note("access", control.scope.rawValue)
+        }
+        Access.shared.refreshPasteboard()
+        if control.scope == .system { Access.shared.granted() }
         Notices.shared.watcher.check(Store.shared.s.notch && Store.shared.s.notices)
-        if ok, tap.quiet() > 2 { clips.prepare() }
-        let wanted = ok && Store.shared.s.needsInput
-        if wanted != tap.running { if wanted { apply() } else { tap.stop() } }
+        if prepare, Store.shared.s.clipboard, tap.quiet() > 2 { clips.prepare() }
+        let monitor = control.canMonitor(Store.shared.s)
+        if retry, monitor, tap.installed, !tap.listening { tap.stop() }
+        if monitor != tap.running || (tap.installed && !tap.running) || tap.listening != Access.shared.listening || (touching && !monitor) {
+            applyInput(Store.shared.s, control)
+        } else {
+            updateListener()
+        }
+    }
+
+    private func updateListener() {
+        let active = tap.listening
+        if Access.shared.listening != active {
+            Access.shared.listening = active
+            Journal.note("input", active ? "listener ready" : "listener stopped")
+        }
+    }
+
+    private func applyInput(_ settings: Settings, _ control: ControlAccess) {
+        let allowed = control.canMonitor(settings)
+        // On wake macOS may have invalidated a port without clearing its reference.
+        if tap.installed && !tap.running { tap.stop() }
+        if allowed {
+            tap.configure(settings)
+            _ = tap.start()
+            tap.takeLevelKeys(settings.levelKeys)
+        } else {
+            if tap.running { tap.stop() }
+            if !ScreenshotCopy.shared.armed { ScreenshotCopy.shared.stop() }
+        }
+        updateListener()
+        let wantTouches = allowed && settings.pad && tap.listening
+        if wantTouches, !touching { touching = pad.startTouches() > 0 }
+        if !wantTouches, touching { pad.cancel(); pad.stopTouches(); touching = false }
     }
 
     /// Starts and stops the parts to match the settings.
     func apply() {
         let s = Store.shared.s
         Journal.shared.check(s.journal)
-        if menuLanguage != Language.current { makeMainMenu() }
-        tap.configure(s)
-        if s.needsInput { _ = tap.start() } else if tap.running { tap.stop() }
-        tap.takeLevelKeys(s.levelKeys)
-        if s.pad, !touching { touching = pad.startTouches() > 0 }
-        if !s.pad, touching { pad.cancel(); pad.stopTouches(); touching = false }
+        if !menuLanguage.isEmpty { ensureEditMenu() }
+        let control = ControlAccess.current
+        if Access.shared.control != control { Access.shared.control = control }
+        applyInput(s, control)
         if s.notch { notch.start() } else { notch.stop() }
         Notices.shared.watcher.check(s.notch && s.notices)
         if !s.notices { Notices.shared.clear() }
@@ -124,7 +192,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         m.delegate = self
         i.menu = m
         item = i
-        makeMainMenu()
+    }
+
+    /// The menu bar item works independently. Only editable windows need
+    /// the application menu, which can load extra AppKit code on first use.
+    func ensureEditMenu() {
+        guard menuLanguage.isEmpty || menuLanguage != Language.current else { return }
+        Journal.time("menu.edit") { makeMainMenu() }
     }
 
     /// Gives text fields their usual editing shortcuts.
@@ -135,6 +209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let main = NSMenu(), app = NSMenuItem(), edit = NSMenuItem()
         app.submenu = NSMenu()
         app.submenu?.addItem(withTitle: tr("Настройки…"), action: #selector(openSettings), keyEquivalent: ",").target = self
+        app.submenu?.addItem(withTitle: tr("Проверить обновления…"), action: #selector(checkUpdates), keyEquivalent: "").target = self
         app.submenu?.addItem(.separator())
         app.submenu?.addItem(withTitle: tr("Закрыть окно"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         app.submenu?.addItem(withTitle: tr("Завершить Снегирь"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -145,52 +220,130 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         edit.submenu?.addItem(withTitle: tr("Скопировать"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         edit.submenu?.addItem(withTitle: tr("Вставить"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.submenu?.addItem(withTitle: tr("Выделить всё"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        edit.submenu?.addItem(.separator())
+        edit.submenu?.addItem(withTitle: tr("Найти настройку"), action: #selector(findSetting), keyEquivalent: "f").target = self
         main.addItem(app)
         main.addItem(edit)
         NSApp.mainMenu = main
     }
 
+    private struct StatusEntry: Equatable {
+        let title: String
+        let icon: String
+        let action: Selector
+        let on: Bool?
+        let key: String
+        let enabled: Bool
+        let modifiers: NSEvent.ModifierFlags
+    }
+    private weak var displayedMenu: NSMenu?
+    private var displayedRows: [StatusEntry?] = []
+    private var menuSymbols: [String: NSImage] = [:]
+
     func menuNeedsUpdate(_ m: NSMenu) {
-        m.removeAllItems()
+        var rows: [StatusEntry?] = []
         m.autoenablesItems = false
         let s = Store.shared.s
-        func add(_ title: String, _ action: Selector, on: Bool? = nil, key: String = "", enabled: Bool = true) {
-            let i = NSMenuItem(title: title, action: action, keyEquivalent: key)
-            i.target = self
-            i.isEnabled = enabled
-            if let on { i.state = on ? .on : .off }
-            m.addItem(i)
+        func add(_ title: String, _ icon: String, _ action: Selector, on: Bool? = nil,
+                 key: String = "", enabled: Bool = true, modifiers: NSEvent.ModifierFlags = .command) {
+            rows.append(StatusEntry(title: title, icon: icon, action: action, on: on,
+                                    key: key, enabled: enabled, modifiers: modifiers))
         }
-        if !AXIsProcessTrusted() {
-            if Access.shared.outdated { add(tr("Починить доступ…"), #selector(repairAccess)) } else { add(tr("Дать доступ…"), #selector(askAccess)) }
-            m.addItem(.separator())
+        let clips = ClipStore.shared
+        let island = NotchState.shared
+        add(tr("История буфера"), "list.clipboard", #selector(openClips),
+            key: Hotkeys.shared.historyUnavailable ? "" : "v", enabled: s.clipboard, modifiers: [.command, .control])
+        if s.clipboard && s.copyScreenshots && !clips.paused && (!Access.shared.listening || ScreenshotCopy.shared.armed) {
+            add(ScreenshotCopy.shared.armed ? tr("Отменить ожидание снимка") : tr("Скопировать следующий снимок (15 с)"),
+                "camera.viewfinder", #selector(copyNextScreenshot))
         }
-        add(tr("Трекпад"), #selector(flipPad), on: s.pad)
-        add(tr("Чёлка"), #selector(flipNotch), on: s.notch)
-        add(tr("Окна"), #selector(flipWindows), on: s.windows)
-        add(tr("Буфер"), #selector(flipClipboard), on: s.clipboard)
-        m.addItem(.separator())
-        add(tr("История буфера"), #selector(openClips), enabled: s.clipboard)
-        add(tr("Не давать Mac уснуть"), #selector(flipAwake), on: Awake.shared.on)
-        m.addItem(.separator())
-        add(tr("Настройки…"), #selector(openSettings), key: ",")
-        add(tr("Завершить Снегирь"), #selector(quit), key: "q")
+        add(clips.paused ? tr("Возобновить историю") : tr("Пауза на 15 минут"),
+            clips.paused ? "play.circle" : "pause.circle", #selector(togglePause), enabled: s.clipboard)
+        add(island.pinned ? tr("Свернуть остров") : tr("Закрепить остров"),
+            island.pinned ? "pin.slash" : "pin", #selector(toggleIsland), enabled: s.notch && !Answer.shared.busy)
+        add(tr("Не давать Mac уснуть"), "cup.and.saucer", #selector(flipAwake), on: Awake.shared.on)
+        rows.append(nil)
+        add(tr("Трекпад"), Page.pad.icon, #selector(flipPad), on: s.pad)
+        add(tr("Чёлка"), Page.notch.icon, #selector(flipNotch), on: s.notch)
+        add(tr("Окна"), Page.windows.icon, #selector(flipWindows), on: s.windows)
+        add(tr("Буфер"), Page.clipboard.icon, #selector(flipClipboard), on: s.clipboard)
+        rows.append(nil)
+        if !Access.shared.accessibility || Access.shared.listenerUnavailable {
+            if Access.shared.outdated { add(tr("Починить доступ…"), "hand.raised", #selector(repairAccess)) }
+            else { add(Access.appControls ? tr("Проверить доступ…") : tr("Дать доступ…"), "hand.raised", #selector(askAccess)) }
+        }
+        if let offer = Updates.shared.offer {
+            add(tr("Доступен Снегирь \(offer.files.version)") + "…", Page.updates.icon, #selector(checkUpdates))
+        } else {
+            add(tr("Проверить обновления…"), Page.updates.icon, #selector(checkUpdates))
+        }
+        add(tr("Настройки…"), "gearshape", #selector(openSettings), key: ",")
+        add(tr("Завершить Снегирь"), "power", #selector(quit), key: "q")
+
+        // AppKit may ask again while the pointer is already over an item.
+        // Recompute all live values, but keep the actual items when nothing changed.
+        if displayedMenu === m, displayedRows == rows, m.numberOfItems == rows.count { return }
+        displayedMenu = m
+        displayedRows = rows
+        m.removeAllItems()
+        for row in rows {
+            guard let row else { m.addItem(.separator()); continue }
+            let item = NSMenuItem(title: row.title, action: row.action, keyEquivalent: row.key)
+            if menuSymbols[row.icon] == nil {
+                menuSymbols[row.icon] = NSImage(systemSymbolName: row.icon, accessibilityDescription: nil)
+            }
+            item.image = menuSymbols[row.icon]
+            item.keyEquivalentModifierMask = row.modifiers
+            item.target = self
+            item.isEnabled = row.enabled
+            if let on = row.on { item.state = on ? .on : .off }
+            m.addItem(item)
+        }
     }
 
-    @objc private func askAccess() { Access.shared.ask() }
+    @objc private func togglePause() {
+        guard Store.shared.s.clipboard else { return }
+        let clips = ClipStore.shared
+        if clips.paused { clips.paused = false }
+        else { clips.pause(until: Date().addingTimeInterval(15 * 60)) }
+    }
+
+    @objc private func toggleIsland() {
+        guard !Answer.shared.busy else { return }
+        if NotchState.shared.pinned { notch.hide() }
+        else { notch.present(NotchState.shared.tab) }
+    }
+
+    @objc private func askAccess() {
+        if Access.appControls { Permissions.shared.open() } else { Access.shared.ask() }
+    }
     @objc private func repairAccess() { Access.shared.repair() }
     @objc private func flipPad() { Store.shared.s.pad.toggle() }
     @objc private func flipNotch() { Store.shared.s.notch.toggle() }
     @objc private func flipWindows() { Store.shared.s.windows.toggle() }
     @objc private func flipClipboard() { Store.shared.s.clipboard.toggle() }
     @objc private func flipAwake() { Awake.shared.toggle() }
+    @objc private func copyNextScreenshot() { ScreenshotCopy.shared.toggleNext() }
     @objc private func openClips() { DispatchQueue.main.async { self.clips.open() } }
     @objc private func quit() { NSApp.terminate(nil) }
 
+    @MainActor @objc private func checkUpdates() {
+        Updates.shared.hidePrompt()
+        Router.shared.page = .updates
+        openSettings()
+        if Updates.shared.offer == nil { Updates.shared.check(manual: true) }
+    }
+
+    @objc private func findSetting() {
+        openSettings()
+        DispatchQueue.main.async { Router.shared.focusRequest &+= 1 }
+    }
+
     @objc func openSettings() {
         Journal.step("the settings open")
+        ensureEditMenu()
         if window == nil {
-            let w = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 920, height: 700), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+            let w = NSWindow(contentRect: CGRect(x: 0, y: 0, width: SettingsView.standard.width, height: SettingsView.standard.height), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
             w.title = tr("Снегирь")
             w.titleVisibility = .hidden
             w.titlebarAppearsTransparent = true
@@ -211,6 +364,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     func applicationDidBecomeActive(_ n: Notification) {
+        guard started else { return }
+        checkAccess()
         if !Hotkeys.shared.failed.isEmpty { Hotkeys.shared.retry() }
     }
 
@@ -231,6 +386,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 }
 
 @main
+@MainActor
 enum Main {
     static let delegate = AppDelegate()
     static func main() {
@@ -262,6 +418,16 @@ enum Main {
             exit(ok ? 0 : 1)
         }
         #endif
+        // A failed handoff must not start a second installer or read the old
+        // profile. The parent is still running and will restore its bundle.
+        if CommandLine.arguments.contains(Relaunch.argument), !AppLocation.installed(Bundle.main.bundleURL) { exit(1) }
+        if AppLocation.needsSetup(Bundle.main.bundleURL) {
+            Language.use(ProcessInfo.processInfo.environment["SNEGIR_LANG"] ?? "auto")
+            app.setActivationPolicy(.regular)
+            app.delegate = SetupController.shared
+            app.run()
+            return
+        }
         app.setActivationPolicy(.accessory)
         app.delegate = delegate
         app.run()

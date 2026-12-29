@@ -5,15 +5,37 @@ import AppKit
 import Carbon.HIToolbox
 import CoreServices
 
-/// macOS owns the screenshot, the floating thumbnail and the file. Only listen after
-/// the full-screen shortcut, for the short interval in which macOS saves that file.
-final class ScreenshotCopy {
+/// macOS owns the screenshot, floating thumbnail and file. Listen briefly after
+/// the full-screen shortcut or a one-shot request from the menu.
+final class ScreenshotCopy: ObservableObject {
     static let shared = ScreenshotCopy()
+
+    enum Outcome {
+        case idle, armed, waiting, destination, unavailable, superseded, copied, failed, timedOut
+        var note: String {
+            switch self {
+            case .idle: tr("После ⌘⇧3 Снегирь дождётся файла от macOS.")
+            case .armed: tr("Сделай снимок ⌘⇧3. Жду один файл в течение 15 секунд.")
+            case .waiting: tr("Жду, пока macOS сохранит файл. Миниатюру можно закрыть.")
+            case .destination: tr("Выбери папку для сохранения в параметрах ⌘⇧5.")
+            case .unavailable: tr("Папка снимков недоступна. Проверь её в параметрах ⌘⇧5 и доступ к файлам.")
+            case .superseded: tr("Снимок пропущен, чтобы сохранить более свежую копию.")
+            case .copied: tr("Последний снимок скопирован. Файл остался на месте.")
+            case .failed: tr("Файл найден, но скопировать снимок не удалось.")
+            case .timedOut: tr("Файл не появился вовремя. Проверь папку снимков и доступ к ней.")
+            }
+        }
+    }
+    @Published private(set) var outcome = Outcome.idle
+    private static let types: Set<String> = ["png", "jpg", "jpeg", "heic", "tiff", "tif", "gif", "bmp"]
 
     private var feed: Feed?
     private var directory: URL?
     private var requests: [Date] = []
     private var delivered = Set<URL>()
+    // A burst of metadata and write events needs one read. If the file was
+    // incomplete, try again only when another event arrived in the meantime.
+    private var pending: [URL: Bool] = [:]
     private var newest = Date.distantPast
     private static let wait: TimeInterval = 15
     private var change = 0
@@ -28,6 +50,7 @@ final class ScreenshotCopy {
     }
 
     static var destination: URL? {
+        if let test = TemporaryProfile.current { return test.appendingPathComponent("Fake Desktop", isDirectory: true) }
         let settings = UserDefaults(suiteName: "com.apple.screencapture")
         if let target = settings?.string(forKey: "target"), target != "file" { return nil }
         if let name = settings?.string(forKey: "location"), !name.isEmpty {
@@ -43,8 +66,32 @@ final class ScreenshotCopy {
         return s.clipboard && s.copyScreenshots && !ClipStore.shared.paused
     }
 
-    func begin(in directory: URL, at date: Date = Date()) {
-        guard enabled, Date().timeIntervalSince(date) < 2 else { return }
+    var armed: Bool { outcome == .armed }
+
+    /// No event tap or permanent directory watch. The user explicitly requests
+    /// one file, which must be created after this click and marked by macOS.
+    func armNext(in directory: URL?) {
+        guard enabled, requests.isEmpty else { return }
+        guard let directory else { stop(.destination); return }
+        begin(in: directory, manual: true)
+    }
+
+    func toggleNext() {
+        if armed { stop() } else { armNext(in: Self.destination) }
+    }
+
+    func trigger(in directory: URL?, at date: Date) {
+        guard enabled, !armed else { return }
+        guard let directory else { stop(.destination); return }
+        begin(in: directory, at: date)
+    }
+
+    func begin(in directory: URL, at date: Date = Date(), replay: Bool = true, manual: Bool = false) {
+        guard enabled else { return }
+        guard Date().timeIntervalSince(date) < 2 else {
+            if requests.isEmpty { stop(.timedOut) }
+            return
+        }
         let count = ClipStore.shared.board.changeCount
         requests.removeAll { date.timeIntervalSince($0) >= Self.wait }
         // Several floating thumbnails can be pending at once. One stream handles
@@ -56,21 +103,25 @@ final class ScreenshotCopy {
             change = count
         }
         requests.append(date)
+        outcome = manual ? .armed : .waiting
         expiry?.cancel()
-        let end = DispatchWorkItem { [weak self] in self?.stop() }
+        let end = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.stop(ClipStore.shared.board.changeCount == self.change ? .timedOut : .superseded)
+        }
         expiry = end
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.wait, execute: end)
         guard starting else { return }
         let current = session
         reader.async {
-            guard let feed = Self.listen(in: directory, since: date) else {
-                DispatchQueue.main.async { if current == self.session { self.stop() } }
+            guard let feed = Self.listen(in: directory, since: date, replay: replay) else {
+                DispatchQueue.main.async { if current == self.session { self.stop(.unavailable) } }
                 return
             }
             DispatchQueue.main.async {
                 guard current == self.session, self.enabled, ClipStore.shared.board.changeCount == self.change else {
                     FSEventStreamRelease(feed.source)
-                    if current == self.session { self.stop() }
+                    if current == self.session { self.stop(self.enabled ? .superseded : .idle) }
                     return
                 }
                 self.feed = feed
@@ -79,7 +130,9 @@ final class ScreenshotCopy {
                     FSEventStreamInvalidate(feed.source)
                     FSEventStreamRelease(feed.source)
                     self.feed = nil
-                    self.stop()
+                    self.stop(.unavailable)
+                } else {
+                    self.catchUp(in: feed.folder, since: date)
                 }
             }
         }
@@ -93,7 +146,7 @@ final class ScreenshotCopy {
 
     /// File names in a per-volume stream are relative to the physical mount point.
     /// Replay from the keystroke so a quick save survives time spent waiting for the UI.
-    private static func listen(in directory: URL, since date: Date) -> Feed? {
+    private static func listen(in directory: URL, since date: Date, replay: Bool) -> Feed? {
         guard let resolved = realpath(directory.path, nil) else { return nil }
         defer { free(resolved) }
         let path = String(cString: resolved)
@@ -115,7 +168,7 @@ final class ScreenshotCopy {
         if let root = try? folder.resourceValues(forKeys: [.volumeURLKey]).volume {
             let mount = root.path == "/" ? "/" : root.path + "/"
             guard path != root.path else { return nil }
-            if path.hasPrefix(mount) {
+            if replay, path.hasPrefix(mount) {
                 let relative = String(path.dropFirst(mount.count))
                 let since = FSEventsGetLastEventIdForDeviceBeforeTime(info.st_dev, date.timeIntervalSince1970)
                 if since > 0, let source = FSEventStreamCreateRelativeToDevice(nil, callback, nil, info.st_dev,
@@ -130,10 +183,44 @@ final class ScreenshotCopy {
         return Feed(source: source, folder: folder, prefix: path + "/")
     }
 
-    func stop() {
+    // FSEvents may have no replay history. After subscribing, close the gap
+    // between the key and stream startup once, off the main thread. Only the
+    // destination itself is considered, never children of a subdirectory.
+    private func catchUp(in folder: URL, since start: Date) {
+        let current = session
+        reader.async {
+            let keys: Set<URLResourceKey> = [.creationDateKey, .isRegularFileKey, .isSymbolicLinkKey]
+            if let changed = try? folder.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+               changed < start { return }
+            guard let contents = try? FileManager.default.contentsOfDirectory(at: folder,
+                includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]) else {
+                DispatchQueue.main.async { if self.session == current { self.stop(.unavailable) } }
+                return
+            }
+            let candidates: [(URL, Date)] = contents.compactMap { file in
+                guard Self.types.contains(file.pathExtension.lowercased()),
+                      let attrs = try? file.resourceValues(forKeys: keys),
+                      attrs.isRegularFile == true, attrs.isSymbolicLink == false,
+                      let created = attrs.creationDate, created >= start else { return nil }
+                return (file, created)
+            }
+            guard !candidates.isEmpty else { return }
+            let sorted = candidates.sorted { $0.1 > $1.1 }
+            DispatchQueue.main.async {
+                guard self.session == current else { return }
+                for (file, _) in sorted where self.session == current {
+                    self.consider(URL(fileURLWithPath: file.path, isDirectory: false))
+                }
+            }
+        }
+    }
+
+    func stop(_ result: Outcome = .idle) {
+        if outcome != result { outcome = result }
         session &+= 1
         requests.removeAll()
         delivered.removeAll()
+        pending.removeAll()
         directory = nil
         newest = .distantPast
         expiry?.cancel(); expiry = nil
@@ -146,16 +233,28 @@ final class ScreenshotCopy {
     }
 
     private func consider(_ file: URL) {
-        guard enabled, ClipStore.shared.board.changeCount == change else { stop(); return }
-        guard ["png", "jpg", "jpeg", "heic", "tiff", "tif", "gif", "bmp"].contains(file.pathExtension.lowercased()) else { return }
+        guard enabled else { stop(); return }
+        guard ClipStore.shared.board.changeCount == change else { stop(.superseded); return }
+        guard Self.types.contains(file.pathExtension.lowercased()) else { return }
         guard !delivered.contains(file), let start = requests.first else { return }
+        if pending[file] != nil {
+            pending[file] = true
+            return
+        }
+        pending[file] = false
         let current = session
         reader.async {
-            guard let picture = Self.picture(file, since: start) else { return }
+            let picture = Self.picture(file, since: start)
             DispatchQueue.main.async {
-                guard self.session == current, !self.delivered.contains(file) else { return }
+                guard self.session == current else { return }
+                let changed = self.pending.removeValue(forKey: file) == true
+                guard let picture else {
+                    if changed { self.consider(URL(fileURLWithPath: file.path, isDirectory: false)) }
+                    return
+                }
                 let history = ClipStore.shared
-                guard self.enabled, history.board.changeCount == self.change else { self.stop(); return }
+                guard self.enabled else { self.stop(); return }
+                guard history.board.changeCount == self.change else { self.stop(.superseded); return }
                 let now = Date()
                 self.requests.removeAll { now.timeIntervalSince($0) >= Self.wait }
                 guard let i = self.requests.lastIndex(where: { $0 <= picture.created }) else { return }
@@ -167,7 +266,7 @@ final class ScreenshotCopy {
                     self.newest = picture.created
                     self.change = history.board.changeCount
                 }
-                if self.requests.isEmpty { self.stop() }
+                if self.requests.isEmpty { self.stop(history.copyFailed ? .failed : .copied) }
             }
         }
     }

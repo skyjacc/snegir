@@ -12,8 +12,22 @@ enum Language {
 
     static let folder: URL = {
         let inside = Bundle.main.resourceURL?.appendingPathComponent("Languages")
-        if let inside, FileManager.default.fileExists(atPath: inside.path) { return inside }
-        return URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("Languages") // started from the source folder
+        if let inside, Bundle.main.bundleURL.pathExtension == "app" || FileManager.default.fileExists(atPath: inside.path) {
+            return inside
+        }
+        // SwiftPM puts the CLI in .build/<triple>/<configuration>. The test
+        // runner may be invoked from anywhere, including an empty directory.
+        if var parent = Bundle.main.executableURL?.resolvingSymlinksInPath().deletingLastPathComponent() {
+            for _ in 0..<4 {
+                if parent.lastPathComponent == ".build" {
+                    let local = parent.deletingLastPathComponent().appendingPathComponent("Languages")
+                    if FileManager.default.fileExists(atPath: local.path) { return local }
+                    break
+                }
+                parent.deleteLastPathComponent()
+            }
+        }
+        return URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("Languages")
     }()
 
     /// Codes of all languages there are, Russian among them.

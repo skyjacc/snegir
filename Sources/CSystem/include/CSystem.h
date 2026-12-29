@@ -6,6 +6,10 @@
 #include <stdint.h>
 #include <CoreGraphics/CoreGraphics.h>
 
+// The SDK supplies the actual authorization constants. Neither query asks for access.
+CFStringRef SNTargetBundleKey(void) CF_RETURNS_NOT_RETAINED;
+CFStringRef SNAllApplications(void) CF_RETURNS_NOT_RETAINED;
+
 // Layout of a touch as reported by the private MultitouchSupport framework.
 typedef struct { float x, y; } SNPoint;
 typedef struct { SNPoint position, velocity; } SNVector;

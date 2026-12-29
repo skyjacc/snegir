@@ -56,43 +56,54 @@ final class Health: NSObject, ObservableObject {
         var n = Now()
         n.fps = Double(ticks) / passed
         n.missed = skipped
-        n.cpu = (c - lastCPU) / passed * 100
+        n.cpu = max(0, (c - lastCPU) / passed * 100)
         n.memory = Self.memory()
         let d = Self.delay()
-        n.delay = d?.average ?? now.delay
+        n.delay = d?.average ?? (Access.shared.listening ? now.delay : nil)
         var l = [0.0, 0, 0]
         if getloadavg(&l, 3) > 0 { n.load = l[0] }
         ticks = 0; skipped = 0; lastTime = t; lastCPU = c
+        record(n, delay: d?.worst)
+    }
+
+    /// Peaks and the current values cover the same interval, including the
+    /// first second in which the window was built.
+    func record(_ n: Now, delay: Double?) {
         seconds += 1
-        // The first second is the page itself being built.
-        if seconds > 1 {
-            missed += n.missed; worstCPU = max(worstCPU, n.cpu); worstDelay = max(worstDelay, d?.worst ?? 0)
-            frames = (frames + [n.fps]).suffix(60)
-            work = (work + [n.cpu]).suffix(60)
-        }
+        missed += n.missed
+        worstCPU = max(worstCPU, n.cpu)
+        worstDelay = max(worstDelay, delay ?? 0)
+        frames = (frames + [n.fps]).suffix(60)
+        work = (work + [n.cpu]).suffix(60)
         now = n
     }
 
     var report: String {
         let i = ProcessInfo.processInfo
-        let yes = AXIsProcessTrusted() ? tr("есть") : tr("нет"), glass = Store.shared.s.glass ? tr("включено") : tr("выключено")
+        let yes = Access.shared.control.description
+        let version = ReleaseVersion.current?.description ?? tr("локальная сборка")
+        let input = Access.shared.input(Store.shared.s, paused: Store.shared.s.historyPause != nil,
+                                        shortcut: Hotkeys.shared.historyRegistered)
+        let glass = Store.shared.s.glass ? tr("включено") : tr("выключено")
         return [
-            tr("Снегирь, диагностика за \(seconds) с"),
+            tr("Снегирь \(version), диагностика за \(seconds) с"),
             tr("macOS \(i.operatingSystemVersionString), ядер: \(cores)"),
             tr("Кадры: \(Int(now.fps.rounded())) в секунду, пропущено \(missed)"),
             tr("Процессор: \(Self.number(now.cpu)) %, больше всего \(Self.number(worstCPU)) %"),
             tr("Память: \(Int(now.memory)) МБ"),
             now.delay.map { tr("Задержка ввода: \(Self.number($0)) мс, худшая \(Self.number(worstDelay)) мс") } ?? tr("Задержка ввода: событий не было"),
-            tr("Очередь задач Mac: \(Self.number(now.load)) на \(cores) ядер"),
+            tr("Средняя нагрузка Mac за минуту: \(Self.number(now.load)) на \(cores) ядер"),
             tr("Нагрев: \(heat)"),
-            tr("Универсальный доступ: \(yes), стекло: \(glass)"),
+            tr("\(Access.controlTitle): \(yes), стекло: \(glass)"),
+            Access.shared.diagnostics,
+            input.diagnostics,
         ].joined(separator: "\n") + (Journal.running ? Self.journal(Journal.now) : "")
     }
 
     /// The journal's part is for whoever reads the code, so it is English like the file itself.
     static func journal(_ j: Journal.Sums) -> String {
         let f = j.freezes.suffix(12).map { "\($0.date.formatted(date: .omitted, time: .standard)) freeze \(Journal.ms($0.seconds)): \($0.place)" }
-        return "\n\n" + (["journal since \(j.since.formatted(date: .omitted, time: .standard)), freezes: \(j.freezeCount)"] + f + Journal.table(j)).joined(separator: "\n")
+        return "\n\n" + (["journal since \(j.since.formatted(date: .omitted, time: .standard)) (\(Int(max(0, ProcessInfo.processInfo.systemUptime - j.started))) s), UI freezes: \(j.freezeCount)"] + f + Journal.table(j)).joined(separator: "\n")
     }
 
     var heat: String {
@@ -151,6 +162,7 @@ final class Health: NSObject, ObservableObject {
 
 /// The last minute, one point a second.
 struct Spark: View {
+    @ThemePalette private var palette
     var values: [Double]
     var top: Double
     var body: some View {
@@ -159,7 +171,7 @@ struct Spark: View {
                 CGPoint(x: g.size.width * CGFloat(60 - values.count + i) / 59, y: g.size.height * (1 - min(1, max(0, v / top))))
             }
             if points.count > 1 {
-                Path { $0.addLines(points) }.stroke(Look.accent, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+                Path { $0.addLines(points) }.stroke(palette[.navigation].mark, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
             }
         }
         .frame(width: 150, height: 26)

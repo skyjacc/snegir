@@ -28,18 +28,21 @@ struct ClipPreview: View {
 private struct ClipPicture: View {
     let clip: Clip
     let side: Int
-    @State private var image: NSImage?
+    @ViewState private var image: NSImage?
+    @ViewState private var requested: UUID?
     var body: some View {
         Group {
             if let i = image ?? ClipStore.shared.picture(clip, side: side) { Image(nsImage: i).resizable().scaledToFit().clipShape(RoundedRectangle(cornerRadius: 6)) } else { Text(clip.title).font(.system(size: 13)) }
         }
         .onAppear { load() }
         .onChange(of: clip.id) { image = nil; load() }
+        .onDisappear { requested = nil }
     }
     private func load() {
         let id = clip.id
+        requested = id
         // Held here as well: macOS empties the cache when memory runs short.
-        if let i = ClipStore.shared.picture(clip, side: side) { image = i } else { ClipStore.shared.paint(clip, side: side) { if id == clip.id { image = $0 } } }
+        if let i = ClipStore.shared.picture(clip, side: side) { image = i } else { ClipStore.shared.paint(clip, side: side) { if id == requested { image = $0 } } }
     }
 }
 
@@ -142,121 +145,235 @@ private struct ClipHover: NSViewRepresentable {
     func updateNSView(_ area: Area, context: Context) { area.select = select }
 }
 
-struct ClipPanelView: View {
-    @ObservedObject var state: ClipPanelState
+/// Observation lives in the detail view. Recognition never writes to the pasteboard.
+struct RecognitionLabel: View {
+    let progress: Reading.Progress
+    let priority: Bool
+    var request: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            switch progress {
+            case .reading:
+                ProgressView().controlSize(.small)
+                Text(tr("Распознаю текст. Картинку уже можно скопировать."))
+            case .queued:
+                Image(systemName: "text.viewfinder")
+                Text(priority ? tr("Эта картинка следующая") : tr("В очереди на распознавание"))
+                if !priority {
+                    Spacer(minLength: 0)
+                    Button(tr("Читать следующей"), action: request).fixedSize()
+                }
+            case .waiting:
+                Label(tr("Распознавание затянулось. Повторю через минуту."), systemImage: "clock")
+            case .failed:
+                Label(tr("Не удалось прочитать текст"), systemImage: "exclamationmark.circle")
+                Spacer(minLength: 0)
+                Button(tr("Проверить снова"), action: request).fixedSize()
+            case .paused:
+                Label(tr("Распознавание на паузе"), systemImage: "pause.circle")
+            case .empty:
+                Label(tr("Текст не найден"), systemImage: "text.viewfinder")
+            case .off, .done: EmptyView()
+            }
+        }
+        .font(.system(size: 12)).foregroundStyle(Look.pearl)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+private struct RecognitionNote: View {
     @ObservedObject var store = ClipStore.shared
+    @ObservedObject var settings = Store.shared
+    let clip: Clip
+    var body: some View {
+        if settings.s.readImages {
+            RecognitionLabel(progress: store.progress(clip), priority: store.priority == clip.id) { store.retryReading(clip) }
+        }
+    }
+}
+
+struct ClipPanelView: View {
+    @ThemePalette private var palette
+    @ObservedObject var state: ClipPanelState
+    @ObservedObject private var store = ClipStore.shared
     @ObservedObject private var access = Access.shared
     var choose: () -> Void
+    var copyOnly: () -> Void = {}
+    var plain: () -> Void = {}
+    var dismiss: () -> Void = {}
     @FocusState private var focus: Bool
+
+    private var canPaste: Bool { access.control.canPaste && state.acceptsPaste }
+    private var hasFilters: Bool { !state.query.isEmpty || state.kind != nil || state.pinnedOnly }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Image(systemName: state.source == nil ? "magnifyingglass" : "wand.and.stars").font(.system(size: 18, weight: .semibold)).foregroundStyle(Look.pearl)
-                if state.source == nil {
-                    TextField("", text: $state.query, prompt: Text(tr("Найти в скопированном")).foregroundStyle(Look.fog)).textFieldStyle(.plain).font(.system(size: 20)).focused($focus)
-                    if store.textTooLarge {
-                        Label(tr("Текст больше \(ClipStore.textLimitMB) МБ не сохранён"), systemImage: "exclamationmark.triangle")
-                            .font(.system(size: 12)).foregroundStyle(Look.pearl).fixedSize()
+            topBar
+            if state.source == nil { filters }
+            Rectangle().fill(Look.slate).frame(height: 1)
+            GeometryReader { space in
+                HStack(spacing: 0) {
+                    list.frame(width: floor(space.size.width * 0.46))
+                    Rectangle().fill(Look.slate).frame(width: 1)
+                    ZStack(alignment: .topLeading) {
+                        if state.presented { detail }
                     }
-                } else {
-                    Text(access.accessibility ? tr("Изменить и вставить") : tr("Изменить и скопировать")).font(.system(size: 20))
-                    Spacer()
-                }
-                if store.copyFailed {
-                    Label(tr("Не удалось скопировать"), systemImage: "exclamationmark.triangle")
-                        .font(.system(size: 12)).foregroundStyle(Look.pearl).fixedSize()
+                    .padding(17).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .background(Color.black.opacity(0.12))
                 }
             }
-            .padding(.horizontal, 20).frame(height: 60)
-
-            if state.source == nil {
-                HStack(spacing: 6) {
-                    pill(tr("Всё"), nil)
-                    ForEach(ClipKind.allCases, id: \.self) { pill($0.title, $0) }
-                    Spacer()
-                }
-                .padding(.horizontal, 16).padding(.bottom, 10)
-            }
-
-            HStack(spacing: 0) {
-                list.frame(width: 400)
-                Rectangle().fill(Look.slate).frame(width: 1)
-                ZStack(alignment: .topLeading) {
-                    if state.presented { detail }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(18)
-            }
-            .frame(maxHeight: .infinity)
-
-            HStack(spacing: 14) {
-                if access.accessibility { hint("↩", tr("вставить")) }
-                else { hint("↩", tr("скопировать")); hint("⌘V", tr("вставить")) }
-                if let clip = state.selected {
-                    if !clip.readable.isEmpty {
-                        hint("⇧↩", clip.kind == .image ? tr("только текст") : tr("без стиля"))
-                        hint("⌘K", tr("изменить"))
-                    }
-                    hint("⌘P", clip.pinned ? tr("открепить") : tr("закрепить"))
-                    hint("⌘⌫", tr("удалить"))
-                } else if state.source != nil { hint("⎋", tr("назад")) }
-                Spacer()
-            }
-            .padding(.horizontal, 20).frame(height: 40).background(Look.slate.opacity(0.5))
+            footer
         }
         .foregroundStyle(Look.snow)
-        .frame(width: 760, height: 480)
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .modifier(GlassBack(shape: RoundedRectangle(cornerRadius: 20, style: .continuous)))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .modifier(GlassBack(shape: RoundedRectangle(cornerRadius: 22, style: .continuous)))
         .environment(\.colorScheme, .dark)
         .onAppear { focus = true }
         .onChange(of: state.opened) { focus = true }
         .onChange(of: state.source) { if state.source == nil { focus = true } }
     }
 
-    private func pill(_ t: String, _ k: ClipKind?) -> some View {
-        let selected = state.kind == k
+    private var topBar: some View {
+        HStack(spacing: 11) {
+            if state.source == nil {
+                Image(systemName: "magnifyingglass").font(.system(size: 17, weight: .medium)).foregroundStyle(palette[.filters].mark)
+                TextField(tr("Найти в скопированном"), text: $state.query,
+                          prompt: Text(tr("Найти в скопированном")).foregroundStyle(Look.fog))
+                    .textFieldStyle(.plain).font(.system(size: 18)).focused($focus)
+                if !state.query.isEmpty {
+                    tool("xmark.circle.fill", tr("Сбросить поиск")) { state.query = ""; focus = true }
+                }
+                if store.paused {
+                    Button { store.paused = false } label: {
+                        Label(store.pauseLabel, systemImage: "pause.fill")
+                            .font(.system(size: 12, weight: .semibold)).foregroundStyle(Look.pearl)
+                    }.buttonStyle(.plain).help(tr("Возобновить историю"))
+                }
+                if store.textTooLarge {
+                    warning(tr("Текст больше \(ClipStore.textLimitMB) МБ не сохранён"))
+                } else if store.saveFailed {
+                    warning(tr("История не записана на диск"))
+                } else if access.pasteboard == .denied {
+                    warning(tr("macOS запретила чтение"))
+                }
+            } else {
+                tool("chevron.left", tr("Назад")) { state.source = nil; state.selectFirst() }
+                Text(canPaste ? tr("Изменить и вставить") : tr("Изменить и скопировать"))
+                    .font(.system(size: 18, weight: .semibold))
+                Spacer(minLength: 0)
+            }
+            if store.copyFailed { warning(tr("Не удалось скопировать")) }
+            tool("xmark", tr("Закрыть окно"), dismiss)
+        }.padding(.horizontal, 18).frame(height: 57)
+    }
+
+    private func warning(_ title: String) -> some View {
+        Label(title, systemImage: "exclamationmark.triangle").font(.system(size: 12))
+            .foregroundStyle(Look.pearl).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func tool(_ icon: String, _ title: String, on: Bool = false, _ act: @escaping () -> Void) -> some View {
+        Button(action: act) { Image(systemName: icon) }
+            .buttonStyle(SquareButton(on: on, size: 28, role: .filters)).help(title).accessibilityLabel(title)
+    }
+
+    private var filters: some View {
+        HStack(spacing: 6) {
+            pill(tr("Всё"), nil)
+            ForEach(ClipKind.allCases, id: \.self) { pill($0.title, $0) }
+            Spacer(minLength: 0)
+            tool(state.pinnedOnly ? "pin.fill" : "pin", tr("Только закреплённые") + "   ⇧⌘P", on: state.pinnedOnly) {
+                state.pinnedOnly.toggle()
+                focus = true
+            }.accessibilityAddTraits(state.pinnedOnly ? .isSelected : [])
+        }.padding(.horizontal, 16).padding(.bottom, 12)
+    }
+
+    private func pill(_ title: String, _ kind: ClipKind?) -> some View {
+        let selected = state.kind == kind
+        let count = state.presented ? state.matches(kind).count : 0
         return Button {
-            state.kind = k
+            state.kind = kind
             focus = true
         } label: {
             HStack(spacing: 5) {
-                Text(t).font(.system(size: 13, weight: .medium))
-                Text("\(state.matches(k).count)").font(.system(size: 11, weight: .medium)).monospacedDigit().opacity(0.72)
+                Text(title).font(.system(size: 13, weight: .medium))
+                Text(state.searching ? "…" : String(count)).font(.system(size: 11, weight: .medium)).monospacedDigit().opacity(selected ? 1 : 0.8)
             }
-            .lineLimit(1).padding(.horizontal, 10).frame(height: 28)
-            .background(Capsule().fill(selected ? Look.pearl : Look.slate))
-            .foregroundStyle(selected ? Look.ink : Look.snow)
+            .lineLimit(1).minimumScaleFactor(0.85).padding(.horizontal, 10).frame(height: 28)
+            .background(Capsule().fill(selected ? palette[.filters].fill : Look.slate))
+            .overlay(Capsule().strokeBorder(selected ? palette[.filters].outline : .clear).allowsHitTesting(false))
+            .foregroundStyle(selected ? palette[.filters].text : Look.snow)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.plain).help(title + "   ⌘[   ⌘]")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private func hint(_ k: String, _ t: String) -> some View {
-        HStack(spacing: 5) { Text(k).fontWeight(.semibold); Text(t).foregroundStyle(Look.fog) }.font(.system(size: 12))
+    private var footer: some View {
+        HStack(spacing: 12) {
+            if state.source != nil {
+                Button { state.source = nil; state.selectFirst() } label: { hint("⎋", tr("назад")) }.buttonStyle(.plain)
+            } else if state.presented, let clip = state.selected {
+                if !clip.readable.isEmpty {
+                    Button(action: plain) { hint("⇧↩", clip.kind == .image ? tr("только текст") : tr("без стиля")) }.buttonStyle(.plain)
+                }
+            }
+            if !canPaste { hint("⌘V", tr("вставить")) }
+            Spacer(minLength: 2)
+            if canPaste {
+                Button(action: copyOnly) { hint("⌘↩", tr("скопировать")) }.buttonStyle(.plain)
+                    .disabled(!state.presented || state.count == 0)
+            }
+            Button(action: choose) {
+                HStack(spacing: 8) {
+                    Text(canPaste ? tr("Вставить") : tr("Скопировать"))
+                    Image(systemName: "return")
+                }
+                .font(.system(size: 13, weight: .semibold))
+                .padding(.horizontal, 14).frame(height: 32)
+                .background(Capsule().fill(palette[.filters].fill)).foregroundStyle(palette[.filters].text)
+                .overlay(Capsule().strokeBorder(palette[.filters].outline).allowsHitTesting(false))
+                .opacity(state.presented && state.count > 0 ? 1 : 0.45)
+                .contentShape(Capsule())
+            }.buttonStyle(.plain).disabled(!state.presented || state.count == 0)
+        }
+        .padding(.horizontal, 18).frame(height: 52).background(Look.slate.opacity(0.48))
+    }
+
+    private func hint(_ key: String, _ text: String) -> some View {
+        HStack(spacing: 6) {
+            Text(key).fontWeight(.semibold).padding(.horizontal, 6).frame(height: 21)
+                .background(RoundedRectangle(cornerRadius: 5).fill(Look.slate))
+            Text(text).foregroundStyle(Look.fog)
+        }.font(.system(size: 12)).lineLimit(1).contentShape(Rectangle())
     }
 
     private var list: some View {
-        // A filtered row must keep the identity of its copy, never its old position.
-        let entries = state.list
+        let entries = state.presented && state.source == nil ? state.list : []
         return ScrollViewReader { scroll in
             ScrollView {
-                LazyVStack(spacing: 2) {
+                LazyVStack(spacing: 3) {
                     if state.source != nil {
-                        ForEach(Array(state.transforms.enumerated()), id: \.offset) { i, t in row(i) { Text(t.0.title).font(.system(size: 14)); Spacer() } }
+                        ForEach(Array(state.transforms.enumerated()), id: \.offset) { i, t in
+                            row(i, id: nil) { Text(t.0.title).font(.system(size: 14)); Spacer() }
+                        }
                     } else {
-                        ForEach(Array(entries.enumerated()), id: \.element.id) { i, c in
-                            row(i) {
-                                Image(systemName: c.kind.icon).font(.system(size: 13)).foregroundStyle(i == state.index ? Look.ink.opacity(0.65) : Look.fog).frame(width: 20)
-                                if c.kind == .image { Text(c.title).font(.system(size: 13)) } else { ClipPreview(clip: c) }
-                                Spacer(minLength: 4)
-                                if c.pinned { Image(systemName: "pin.fill").font(.system(size: 11)) }
-                                if i < 9 { Text("⌘\(i + 1)").font(.system(size: 11)).foregroundStyle(i == state.index ? Look.ink.opacity(0.65) : Look.fog) }
+                        ForEach(Array(entries.enumerated()), id: \.element.id) { i, clip in
+                            row(i, id: clip.id) {
+                                Image(systemName: clip.kind.icon).font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(i == state.index ? palette[.selection].text : Look.pearl).frame(width: 22)
+                                if clip.kind == .image { Text(clip.title).font(.system(size: 13)) }
+                                else { ClipPreview(clip: clip) }
+                                Spacer(minLength: 3)
+                                if clip.pinned { Image(systemName: "pin.fill").font(.system(size: 11)) }
+                                if i < 9 { Text("⌘\(i + 1)").font(.system(size: 11, weight: .medium)).opacity(i == state.index ? 1 : 0.75) }
                             }
                         }
                     }
-                }.padding(8)
+                }.padding(9)
             }
             .onChange(of: state.scrollRequest) {
                 if state.source != nil { scroll.scrollTo(state.index) }
@@ -264,42 +381,101 @@ struct ClipPanelView: View {
             }
             .onChange(of: state.opened) { if let first = entries.first { scroll.scrollTo(first.id, anchor: .top) } }
             .overlay {
-                if state.preparing {
-                    ProgressView(tr("Подготовка вариантов…")).controlSize(.small)
-                } else if state.count == 0 {
-                    Text(state.source != nil ? tr("Нечего менять") : store.items.isEmpty ? tr("Скопируй что-нибудь, и оно появится здесь") : tr("Ничего не нашлось"))
-                        .font(.system(size: 14)).foregroundStyle(Look.fog)
-                }
+                if state.presented && state.count == 0 { emptyList }
             }
         }
     }
 
-    private func row<V: View>(_ i: Int, @ViewBuilder _ content: () -> V) -> some View {
-        HStack(spacing: 8, content: content)
-            .padding(.horizontal, 10).frame(height: 38)
-            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(i == state.index ? Look.pearl : .clear))
-            .foregroundStyle(i == state.index ? Look.ink : Look.snow)
-            .contentShape(Rectangle())
-            .background { ClipHover { state.hover(i) } }
-            .onTapGesture { state.index = i; choose() }
+    @ViewBuilder private var emptyList: some View {
+        if state.preparing || state.searching {
+            ProgressView(state.preparing ? tr("Подготовка вариантов…") : tr("Ищу в истории…")).controlSize(.small)
+        } else {
+            VStack(spacing: 12) {
+                Image(systemName: state.pinnedOnly ? "pin.slash" : "doc.text.magnifyingglass")
+                    .font(.system(size: 27)).foregroundStyle(Look.pearl)
+                Text(state.source != nil ? tr("Нечего менять") :
+                    store.paused && store.items.isEmpty ? store.pauseLabel :
+                    store.items.isEmpty ? tr("Скопируй что-нибудь, и оно появится здесь") : tr("Ничего не нашлось"))
+                    .font(.system(size: 14)).foregroundStyle(Look.fog).multilineTextAlignment(.center)
+                if hasFilters, state.source == nil {
+                    Button(tr("Сбросить фильтры")) { state.clearFilters(); focus = true }
+                }
+            }.padding(22)
+        }
+    }
+
+    private func row<V: View>(_ i: Int, id: UUID?, @ViewBuilder _ content: () -> V) -> some View {
+        let selected = i == state.index
+        return Button {
+            if let id {
+                guard state.select(id) else { return }
+            } else {
+                guard state.source != nil, state.transforms.indices.contains(i) else { return }
+                state.index = i
+            }
+            choose()
+        } label: {
+            HStack(spacing: 8, content: content)
+                .padding(.horizontal, 11).frame(height: 41)
+                .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(selected ? palette[.selection].fill : .clear))
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(selected ? palette[.selection].outline : .clear).allowsHitTesting(false))
+                .foregroundStyle(selected ? palette[.selection].text : Look.snow)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .background {
+            ClipHover {
+                if let id, !(state.list.indices.contains(i) && state.list[i].id == id) { return }
+                state.hover(i)
+            }
+        }
     }
 
     @ViewBuilder private var detail: some View {
         if state.source != nil {
             if state.transforms.indices.contains(state.index) { LongText(text: state.transforms[state.index].1, mono: true).id(state.index) }
-        } else if state.list.indices.contains(state.index) {
-            let c = state.list[state.index]
-            VStack(alignment: .leading, spacing: 10) {
-                if c.kind == .image {
-                    ClipPreview(clip: c, lines: 8).frame(maxWidth: .infinity, maxHeight: .infinity)
-                    if !c.readable.isEmpty { LongText(text: c.readable, size: 12).frame(height: 96) }
-                } else if c.kind == .color {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color(hex: c.text) ?? .clear).frame(maxHeight: .infinity)
-                } else {
-                    LongText(text: c.kind == .file ? c.paths.joined(separator: "\n") : c.text, mono: c.kind == .code)
+        } else if let clip = state.selected {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 6) {
+                    Text(clip.kind.title).font(.system(size: 12, weight: .semibold)).foregroundStyle(Look.pearl)
+                    Spacer(minLength: 4)
+                    if !clip.readable.isEmpty {
+                        tool("wand.and.stars", tr("изменить") + "   ⌘K") { state.transformSelected() }
+                    }
+                    tool(clip.pinned ? "pin.fill" : "pin", (clip.pinned ? tr("открепить") : tr("закрепить")) + "   ⌘P", on: clip.pinned) {
+                        if state.select(clip.id) { state.togglePin() }
+                    }
+                    tool("trash", tr("удалить") + "   ⌘⌫") {
+                        if state.select(clip.id) { state.removeSelected() }
+                    }
                 }
-                Text([c.app, c.date.formatted(.relative(presentation: .named).locale(Language.locale))].filter { !$0.isEmpty }.joined(separator: ", ")).font(.system(size: 12)).foregroundStyle(Look.fog)
-            }.id(c.id)
+                if clip.kind == .image {
+                    ClipPreview(clip: clip, lines: 8).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if !clip.readable.isEmpty { LongText(text: clip.readable, size: 12).frame(height: 86) }
+                    else { RecognitionNote(clip: clip) }
+                } else if clip.kind == .color {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color(hex: clip.text) ?? .clear).frame(maxHeight: .infinity)
+                    Text(clip.text).font(.system(size: 16, weight: .semibold, design: .monospaced)).textSelection(.enabled)
+                } else {
+                    LongText(text: clip.kind == .file ? clip.paths.joined(separator: "\n") : clip.text, mono: clip.kind == .code)
+                }
+                HStack(spacing: 6) {
+                    Text([clip.app, clip.date.formatted(.relative(presentation: .named).locale(Language.locale))]
+                        .filter { !$0.isEmpty }.joined(separator: " · ")).lineLimit(1)
+                    Spacer(minLength: 0)
+                    if let size = clip.size { Text(size) }
+                    else if !clip.text.isEmpty {
+                        Text(Int64(clip.text.utf8.count).formatted(.byteCount(style: .file).locale(Language.locale)))
+                    }
+                }.font(.system(size: 12)).foregroundStyle(Look.fog)
+            }.id(clip.id)
+        } else {
+            VStack(spacing: 8) {
+                Image(systemName: "text.viewfinder").font(.system(size: 34, weight: .light))
+                Text(tr("Предпросмотр")).font(.system(size: 13, weight: .medium))
+            }.foregroundStyle(Look.fog).frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 }

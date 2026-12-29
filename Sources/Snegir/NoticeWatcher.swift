@@ -24,7 +24,7 @@ final class NoticeWatcher {
     private var center: NSRunningApplication?
 
     func check(_ on: Bool) {
-        guard on, AXIsProcessTrusted() else { stop(); return }
+        guard on, Access.shared.control.allows("com.apple.notificationcenterui") else { stop(); return }
         // Asking for it again every time can block; this one says itself when it has quit.
         if center?.isTerminated != false { center = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.notificationcenterui").first }
         guard let now = center?.processIdentifier else { return }

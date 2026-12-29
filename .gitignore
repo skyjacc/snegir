@@ -1,4 +1,6 @@
 .build/
 Snegir.app/
 *.dmg
+.snegir-pack.*/
+Snegir.update.json
 .DS_Store

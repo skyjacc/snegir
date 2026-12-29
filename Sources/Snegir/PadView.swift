@@ -8,6 +8,7 @@ import SwiftUI
 // MARK: - Picture of the trackpad
 
 struct PadView: View {
+    @ThemePalette private var palette
     @ObservedObject var state: PadState
     /// Glass needs something behind it, so the copy in Settings is solid.
     var glass = true
@@ -30,9 +31,9 @@ struct PadView: View {
                         let on = state.zone == .button(i)
                         Image(systemName: act.icon)
                             .font(.system(size: h * 0.075, weight: .semibold))
-                            .foregroundStyle(on ? Look.ink : Look.snow)
+                            .foregroundStyle(on ? palette[.trackpad].text : Look.snow)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .background(RoundedRectangle(cornerRadius: h * 0.05, style: .continuous).fill(on ? Look.pearl : Look.slate))
+                            .background(RoundedRectangle(cornerRadius: h * 0.05, style: .continuous).fill(on ? palette[.trackpad].fill : Look.slate))
                             .padding(h * 0.018)
                     }
                 }
@@ -42,13 +43,13 @@ struct PadView: View {
                 if l.bottom != .none {
                     Image(systemName: l.bottom.icon)
                         .font(.system(size: h * 0.06, weight: .semibold))
-                        .foregroundStyle(state.zone == .bottom ? Look.ink : Look.fog)
+                        .foregroundStyle(state.zone == .bottom ? palette[.trackpad].text : Look.fog)
                         .frame(width: w * (to - from) - h * 0.04, height: h * PadShape.bottom - h * 0.04)
-                        .background(Capsule().fill(state.zone == .bottom ? Look.pearl : Look.slate))
+                        .background(Capsule().fill(state.zone == .bottom ? palette[.trackpad].fill : Look.slate))
                         .offset(x: w * from + h * 0.02, y: h * (1 - PadShape.bottom) + h * 0.01)
                 }
 
-                if layers { PadTrail(trace: state.trace) } else { Color.clear }
+                if layers { PadTrail(trace: state.trace, color: palette[.trackpad].visible) } else { Color.clear }
 
                 if let m = state.message {
                     VStack(spacing: h * 0.03) {
@@ -73,13 +74,14 @@ struct PadView: View {
 
     private func slider(_ s: Slider, on: Bool) -> some View {
         GeometryReader { g in
+            let tone = palette[s == .volume ? .volume : s == .brightness ? .brightness : .trackpad]
             let level = s.hasLevel ? CGFloat(state.levels[s] ?? 0) : 0
             ZStack(alignment: .bottom) {
-                Rectangle().fill(on && !s.hasLevel ? Look.pearl : Look.slate)
-                Rectangle().fill(on ? Look.pearl : Look.pearl.opacity(0.38)).frame(height: g.size.height * level)
+                Rectangle().fill(on && !s.hasLevel ? tone.mark : Look.slate)
+                Rectangle().fill(on ? tone.mark : tone.mark.opacity(0.44)).frame(height: g.size.height * level)
                 Image(systemName: s.icon)
                     .font(.system(size: g.size.width * 0.36, weight: .semibold))
-                    .foregroundStyle(on && (level > 0.12 || !s.hasLevel) ? Look.ink : Look.snow)
+                    .foregroundStyle(on && (level > 0.12 || !s.hasLevel) ? tone.markText : Look.snow)
                     .padding(.bottom, g.size.width * 0.35)
             }
             .clipShape(RoundedRectangle(cornerRadius: g.size.width * 0.3, style: .continuous))
@@ -91,8 +93,9 @@ struct PadView: View {
 /// The finger and its line. They change with every movement, so they are two plain layers that SwiftUI never touches.
 private struct PadTrail: NSViewRepresentable {
     let trace: PadState.Trace
+    let color: TintRGB
     func makeNSView(context: Context) -> TrailView { TrailView(trace) }
-    func updateNSView(_ v: TrailView, context: Context) {}
+    func updateNSView(_ v: TrailView, context: Context) { v.tint(color) }
 }
 
 private final class TrailView: NSView {
@@ -105,7 +108,6 @@ private final class TrailView: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         line.fillColor = nil
-        line.strokeColor = NSColor(Look.pearl).cgColor
         line.lineCap = .round
         line.lineJoin = .round
         dot.backgroundColor = .white
@@ -114,6 +116,13 @@ private final class TrailView: NSView {
         watch = t.moved.sink { [weak self] in self?.draw() }
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    private var last: TintRGB?
+    func tint(_ color: TintRGB) {
+        guard last != color else { return }
+        last = color
+        line.strokeColor = NSColor(color.color).cgColor
+    }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override func layout() { super.layout(); draw() }

@@ -3,6 +3,7 @@
 
 import AppKit
 import Vision
+import os
 
 /// Finds the words in a picture. macOS does it on this Mac, nothing is sent anywhere.
 /// It takes about 80 MB, so it runs as a short process of its own: `Snegir --read file.png`.
@@ -28,18 +29,97 @@ enum Reading {
         String(lines.filter { !ClipStore.looksLikeCard($0) }.joined(separator: "\n").prefix(20_000))
     }
 
-    /// Waits for the other process; call it away from the main thread.
+    enum Result: Equatable {
+        case text(String), timeout, failed
+    }
+
+    enum Progress { case off, paused, queued, reading, waiting, failed, empty, done }
+
+    /// After an OS update Vision can still be preparing its model when the
+    /// worker times out. Retry that image once, without blocking newer items.
+    struct Retries {
+        private enum State { case waiting, retry, skipped }
+        private var state: [UUID: State] = [:]
+
+        func progress(_ id: UUID) -> Progress {
+            switch state[id] {
+            case .waiting: .waiting
+            case .skipped: .failed
+            case .retry, nil: .queued
+            }
+        }
+
+        func canRead(_ id: UUID) -> Bool { progress(id) == .queued }
+
+        mutating func record(_ result: Result, for id: UUID) -> Bool {
+            switch result {
+            case .text: state[id] = nil
+            case .timeout where state[id] == nil:
+                state[id] = .waiting
+                return true
+            case .failed, .timeout: state[id] = .skipped
+            }
+            return false
+        }
+
+        mutating func resume(_ id: UUID) -> Bool {
+            guard state[id] == .waiting else { return false }
+            state[id] = .retry
+            return true
+        }
+
+        mutating func remove(_ id: UUID) { state[id] = nil }
+    }
+
     static func words(in file: URL) -> String? {
-        guard let me = Bundle.main.executableURL else { return nil }
-        let p = Process(), pipe = Pipe()
-        p.executableURL = me
-        p.arguments = ["--read", file.path]
-        p.standardOutput = pipe
-        p.standardError = FileHandle.nullDevice
-        p.qualityOfService = .utility
-        guard (try? p.run()) != nil else { return nil } // it ends by itself at the limit
-        let d = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return p.terminationStatus == 0 ? String(decoding: d, as: UTF8.self) : nil
+        if case .text(let words) = Worker(UUID()).attempt(in: file) { return words }
+        return nil
+    }
+
+    /// A single image, on the serial OCR queue. Only the worker that started
+    /// this child may stop it. Cancellation never waits for Vision on the UI thread.
+    final class Worker {
+        let id: UUID
+        init(_ id: UUID) { self.id = id }
+
+        private struct State {
+            var cancelled = false
+            var process: Process?
+        }
+        private let state = OSAllocatedUnfairLock(initialState: State())
+        var cancelled: Bool { state.withLock { $0.cancelled } }
+
+        func cancel() {
+            let child = state.withLock { s -> Process? in
+                guard !s.cancelled else { return nil }
+                s.cancelled = true
+                return s.process
+            }
+            if let child {
+                DispatchQueue.global(qos: .utility).async { if child.isRunning { child.terminate() } }
+            }
+        }
+
+        /// A cancelled attempt has no result, including if it lost a race with launch.
+        func attempt(in file: URL) -> Result? {
+            guard !cancelled else { return nil }
+            guard let me = Bundle.main.executableURL else { return .failed }
+            let child = Process(), pipe = Pipe()
+            child.executableURL = me
+            child.arguments = ["--read", file.path]
+            child.standardOutput = pipe
+            child.standardError = FileHandle.nullDevice
+            child.qualityOfService = .utility
+            guard (try? child.run()) != nil else { return cancelled ? nil : .failed }
+            let stop = state.withLock { s in s.process = child; return s.cancelled }
+            if stop && child.isRunning { child.terminate() }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            child.waitUntilExit()
+            let ignored = state.withLock { s in s.process = nil; return s.cancelled }
+            guard !ignored else { return nil }
+            if child.terminationReason == .uncaughtSignal, child.terminationStatus == SIGALRM { return .timeout }
+            guard child.terminationReason == .exit, child.terminationStatus == 0 else { return .failed }
+            return .text(String(decoding: data, as: UTF8.self))
+        }
     }
 }

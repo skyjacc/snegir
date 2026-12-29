@@ -11,6 +11,10 @@ enum NotchTab: String, CaseIterable {
         allCases.filter { ($0 != .clips || settings.clipboard) && ($0 != .notices || settings.notices) }
     }
 
+    static func clamped(_ tab: Self, for settings: Settings) -> Self {
+        visible(settings).contains(tab) ? tab : .home
+    }
+
     var icon: String {
         switch self {
         case .home: "music.note"
@@ -43,6 +47,11 @@ final class NotchState: ObservableObject {
     }
 
     @Published var open = false
+    @Published var pinned = false
+    var canAutoClose: Bool { !pinned && (!peek || !Answer.shared.busy) }
+    var canDismissOnClick: Bool {
+        !pinned && (!peek || !Answer.shared.busy || (Answer.shared.words.isEmpty && !Answer.shared.sending))
+    }
     @Published var tab: NotchTab = .home
     @Published var flash: Flash?
     @Published var size = CGSize(width: 190, height: 32)
@@ -107,7 +116,7 @@ final class NotchState: ObservableObject {
     func reset() {
         clear?.cancel(); clear = nil
         cached = nil
-        open = false; peek = false; dropping = false; overAirDrop = false; flash = nil
+        open = false; pinned = false; peek = false; dropping = false; overAirDrop = false; flash = nil
         close = {}; takeKeys = {}
     }
     var openSize: CGSize {
@@ -136,6 +145,31 @@ private final class KeyPanel: NSPanel {
     override func constrainFrameRect(_ r: NSRect, to screen: NSScreen?) -> NSRect { r }
 }
 
+/// A banner appearing underneath a resting pointer must not open on its own.
+/// Entering from outside the tracking area, even in one movement, is deliberate.
+struct NoticeHover {
+    private var previous: CGPoint?
+    private var last: String?
+    private var blocked = false
+
+    mutating func outside(_ point: CGPoint) {
+        previous = point
+        last = nil
+        blocked = false
+    }
+
+    mutating func accepts(_ point: CGPoint, bar: CGRect, banner: CGRect, id: String) -> Bool {
+        let inside = banner.contains(point)
+        if last != id {
+            blocked = inside && !bar.contains(point) && (previous.map { banner.contains($0) } ?? true)
+        }
+        if !inside { blocked = false }
+        last = id
+        previous = point
+        return bar.contains(point) || (inside && !blocked)
+    }
+}
+
 final class NotchController {
     static let area = CGSize(width: 680, height: 260)
     private let state = NotchState.shared
@@ -145,16 +179,22 @@ final class NotchController {
     private var opening: DispatchWorkItem?
     private var dragCount = NSPasteboard(name: .drag).changeCount
     private var screen: NSScreen?
-    /// The notification that came down right over the mouse. It stays out of the way until the mouse has left it.
-    private var inWay: String?
-    private var met: String?
+    private var trackingBounds = CGRect.zero
+
+    static func hoverDelay(_ milliseconds: Int) -> TimeInterval {
+        Double(min(800, max(50, milliseconds))) / 1000
+    }
+    private var hover = NoticeHover()
     private(set) var running = false
 
     func start() {
         guard !running else { return }
         running = true
         state.close = { [weak self] in self?.hide() }
-        state.takeKeys = { [weak self] in self?.panel?.makeKey() }
+        state.takeKeys = { [weak self] in
+            AppDelegate.shared?.ensureEditMenu()
+            self?.panel?.makeKey()
+        }
         let p = KeyPanel(contentRect: CGRect(origin: .zero, size: Self.area), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         p.isOpaque = false
         p.backgroundColor = .clear
@@ -173,6 +213,12 @@ final class NotchController {
         let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .leftMouseUp, .leftMouseDown]
         if let m = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] in self?.track($0) }) { monitors.append(m) }
         if let m = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { [weak self] in self?.track($0); return $0 }) { monitors.append(m) }
+        if let m = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
+            guard let self, self.state.open, self.panel?.isKeyWindow == true,
+                  event.keyCode == 53, !self.state.peek else { return event }
+            self.hide()
+            return nil
+        }) { monitors.append(m) }
         NowPlaying.shared.start()
         Battery.shared.start()
     }
@@ -188,7 +234,8 @@ final class NotchController {
         state.reset()
         panel?.close()
         panel = nil
-        screen = nil; met = nil; inWay = nil
+        screen = nil
+        hover = NoticeHover()
         NowPlaying.shared.stop()
         Battery.shared.stop()
     }
@@ -204,22 +251,20 @@ final class NotchController {
             state.hasNotch = false
             state.size = CGSize(width: 180, height: max(24, s.frame.maxY - s.visibleFrame.maxY))
         }
-        panel.setFrame(CGRect(x: s.frame.midX - Self.area.width / 2, y: s.frame.maxY - Self.area.height, width: Self.area.width, height: Self.area.height), display: true)
+        let area = CGRect(x: s.frame.midX - Self.area.width / 2, y: s.frame.maxY - Self.area.height, width: Self.area.width, height: Self.area.height)
+        trackingBounds = area.insetBy(dx: -14, dy: -14)
+        panel.setFrame(area, display: true)
     }
 
     private func track(_ e: NSEvent) {
         guard running, let s = screen else { return }
         let p = NSEvent.mouseLocation
-        let live = state.live
-        let wings = NotchState.wings(for: live)
-        var small = CGRect(x: s.frame.midX - state.size.width / 2 - wings.left, y: s.frame.maxY - state.size.height, width: state.size.width + wings.left + wings.right, height: state.size.height + 2)
-        let fresh = live == .notice ? Notices.shared.fresh?.id : nil
-        if !state.open, fresh != nil, let d = state.drop {
-            let under = CGRect(x: s.frame.midX - d.width / 2, y: s.frame.maxY - d.height, width: d.width, height: d.height + 2)
-            if met != fresh { inWay = under.contains(p) && !small.contains(p) ? fresh : nil } else if !under.contains(p) { inWay = nil }
-            if inWay == nil { small = under }
+        // Ignore movement elsewhere on the display before reading any live data.
+        if !state.open, !trackingBounds.contains(p) {
+            if opening != nil { cancelDelays() }
+            hover.outside(p)
+            return
         }
-        met = fresh
         if state.open {
             let o = state.openSize
             if state.dropping {
@@ -229,14 +274,29 @@ final class NotchController {
             // A card is narrower than the line it grew from, so the ends of that line still count.
             let w = state.peek ? max(o.width, state.size.width + 2 * NotchState.noticeWings.right) : o.width
             let big = CGRect(x: s.frame.midX - w / 2, y: s.frame.maxY - o.height, width: w, height: o.height + 2).insetBy(dx: -14, dy: -14)
-            if big.contains(p) { closing?.cancel(); closing = nil } else if state.peek, Answer.shared.busy {
-                // Someone is writing: the mouse may go anywhere, and only a click elsewhere with nothing written closes it.
-                if e.type == .leftMouseDown, Answer.shared.words.isEmpty, !Answer.shared.sending { hide() }
-            } else if e.type == .leftMouseDown { hide() }
-            else if closing == nil { closeSoon() }
+            // The transparent frame of a pinned panel must not block clicks in the app below it.
+            let island = CGRect(x: s.frame.midX - o.width / 2, y: s.frame.maxY - o.height, width: o.width, height: o.height + 2)
+            let ignore = !island.contains(p) && !state.dropping
+            if panel?.ignoresMouseEvents != ignore { panel?.ignoresMouseEvents = ignore }
+            if big.contains(p) || state.pinned { closing?.cancel(); closing = nil }
+            else if e.type == .leftMouseDown && state.canDismissOnClick { hide() }
+            else if state.canAutoClose && closing == nil { closeSoon() }
             return
         }
-        guard small.contains(p) else { opening?.cancel(); opening = nil; return }
+        let live = state.live
+        let wings = NotchState.wings(for: live)
+        let bar = CGRect(x: s.frame.midX - state.size.width / 2 - wings.left, y: s.frame.maxY - state.size.height,
+                         width: state.size.width + wings.left + wings.right, height: state.size.height + 2)
+        let inside: Bool
+        if live == .notice, let fresh = Notices.shared.fresh?.id, let d = state.drop {
+            let banner = CGRect(x: s.frame.midX - d.width / 2, y: s.frame.maxY - d.height,
+                                width: d.width, height: d.height + 2)
+            inside = hover.accepts(p, bar: bar, banner: banner, id: fresh)
+        } else {
+            hover.outside(p)
+            inside = bar.contains(p)
+        }
+        guard inside else { opening?.cancel(); opening = nil; return }
         switch e.type {
         case .leftMouseDragged:
             let board = NSPasteboard(name: .drag)
@@ -251,7 +311,8 @@ final class NotchController {
                 if Store.shared.s.notchHover { self?.show() }
             }
             opening = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: work)
+            let delay = Self.hoverDelay(Store.shared.s.notchHoverMilliseconds)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         default: break
         }
     }
@@ -261,22 +322,38 @@ final class NotchController {
         closing?.cancel(); closing = nil
     }
 
+    /// A menu command must leave the panel open while the pointer travels to it.
+    func present(_ tab: NotchTab) {
+        guard Store.shared.s.notch, !Answer.shared.busy else { return }
+        if !running { start() }
+        cancelDelays()
+        state.tab = NotchTab.clamped(tab, for: Store.shared.s)
+        if state.peek { state.peek = false; Notices.shared.resume() }
+        state.pinned = true
+        show(whole: true)
+    }
+
+    private func animate(_ changes: () -> Void) {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { changes() }
+        else { withAnimation(.spring(response: 0.32, dampingFraction: 0.88), changes) }
+    }
+
     func show(whole: Bool = false) {
         cancelDelays()
         guard running, !state.open else { return }
         Journal.step("the notch opens")
         panel?.ignoresMouseEvents = false
         state.peek = !whole && state.live == .notice
-        if !NotchTab.visible(Store.shared.s).contains(state.tab) { state.tab = .home }
+        state.tab = NotchTab.clamped(state.tab, for: Store.shared.s)
         Agenda.shared.check(Store.shared.s.calendar)
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.8)) { state.open = true }
+        animate { state.open = true }
     }
 
     private func closeSoon() {
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.closing = nil
-            if !self.state.peek || !Answer.shared.busy { self.hide() }
+            if self.state.canAutoClose { self.hide() }
         }
         closing = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: work)
@@ -293,6 +370,11 @@ final class NotchController {
         panel?.makeFirstResponder(nil)
         if panel?.isKeyWindow == true { panel?.orderOut(nil); panel?.orderFrontRegardless() }
         let read = state.open && state.peek
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.9)) { state.open = false; state.peek = false; if read { Notices.shared.dismiss() } else { Notices.shared.resume() } }
+        animate {
+            state.open = false
+            state.pinned = false
+            state.peek = false
+            if read { Notices.shared.dismiss() } else { Notices.shared.resume() }
+        }
     }
 }

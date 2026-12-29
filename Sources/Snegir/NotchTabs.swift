@@ -43,23 +43,30 @@ final class AirDrop: NSObject, NSSharingServiceDelegate {
 }
 
 struct TimerTab: View {
+    @ThemePalette private var palette
     @ObservedObject var timer = Countdown.shared
     var body: some View {
         if timer.active {
-            HStack(spacing: 26) {
-                TimelineView(.periodic(from: .now, by: 0.5)) { c in
-                    let left = timer.remaining(c.date)
-                    HStack(spacing: 26) {
-                        Circle().stroke(Look.slate, lineWidth: 10)
-                            .overlay(Circle().trim(from: 0, to: timer.total > 0 ? left / timer.total : 0)
-                                .stroke(Look.pearl, style: StrokeStyle(lineWidth: 10, lineCap: .round)).rotationEffect(.degrees(-90)))
-                            .frame(width: 96, height: 96)
-                        Text(Countdown.text(left)).font(.system(size: 54, weight: .bold)).monospacedDigit().frame(minWidth: 170, alignment: .leading)
+            HStack(spacing: 18) {
+                if let paused = timer.paused {
+                    readout(paused, paused: true)
+                } else {
+                    TimelineView(.periodic(from: .now, by: 1)) { c in
+                        readout(timer.remaining(c.date), paused: false)
                     }
+                }
+                if timer.extensionMinutes > 0 {
+                    Button { timer.extend(by: timer.extensionMinutes) } label: {
+                        Text(tr("+\(timer.extensionMinutes) мин"))
+                            .font(.system(size: 14, weight: .semibold))
+                            .frame(width: 70, height: 40)
+                            .background(Capsule().fill(Look.slate)).contentShape(Capsule())
+                    }.buttonStyle(.plain).accessibilityLabel(tr("Добавить время"))
                 }
                 Button { timer.togglePause() } label: { Image(systemName: timer.paused == nil ? "pause.fill" : "play.fill") }
                     .buttonStyle(SquareButton(on: true, size: 46)).accessibilityLabel(timer.paused == nil ? tr("Пауза") : tr("Продолжить"))
-                Button { timer.cancel() } label: { Image(systemName: "xmark") }.buttonStyle(SquareButton(size: 46)).accessibilityLabel(tr("Сбросить"))
+                Button { timer.cancel() } label: { Image(systemName: "xmark") }
+                    .buttonStyle(SquareButton(size: 46)).accessibilityLabel(tr("Сбросить"))
             }
         } else {
             VStack(spacing: 14) {
@@ -79,9 +86,26 @@ struct TimerTab: View {
             }
         }
     }
+    private func readout(_ left: Double, paused: Bool) -> some View {
+        HStack(spacing: 19) {
+            let color = palette[.playback].mark.opacity(paused ? 0.78 : 1)
+            ZStack {
+                Circle().stroke(Look.slate, lineWidth: 8)
+                Circle().trim(from: 0, to: timer.total > 0 ? min(1, max(0, left / timer.total)) : 0)
+                    .stroke(color, style: StrokeStyle(lineWidth: 8, lineCap: .round)).rotationEffect(.degrees(-90))
+                Image(systemName: paused ? "pause.fill" : "timer").font(.system(size: 26)).foregroundStyle(color)
+            }.frame(width: 86, height: 86).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(paused ? tr("Пауза") : tr("Осталось")).font(.system(size: 13, weight: .semibold)).foregroundStyle(color)
+                Text(Countdown.text(left)).font(.system(size: 48, weight: .semibold, design: .rounded))
+                    .monospacedDigit().lineLimit(1).minimumScaleFactor(0.72)
+            }.frame(width: 195, alignment: .leading)
+        }
+    }
 }
 
 struct ShelfTab: View {
+    @ThemePalette private var palette
     @ObservedObject var store = Store.shared
     @ObservedObject var state = NotchState.shared
     var body: some View {
@@ -128,9 +152,9 @@ struct ShelfTab: View {
 
     private func place(_ icon: String, _ text: String, _ on: Bool) -> some View {
         RoundedRectangle(cornerRadius: 16, style: .continuous)
-            .strokeBorder(on ? Look.pearl : Look.slate, style: StrokeStyle(lineWidth: 2, dash: [7, 6]))
+            .strokeBorder(on ? palette[.island].mark : Look.slate, style: StrokeStyle(lineWidth: 2, dash: [7, 6]))
             .overlay(VStack(spacing: 6) {
-                Image(systemName: icon).font(.system(size: 28)).foregroundStyle(on ? Look.pearl : Look.fog)
+                Image(systemName: icon).font(.system(size: 28)).foregroundStyle(on ? palette[.island].mark : Look.fog)
                 Text(text).font(.system(size: 15, weight: .medium))
             })
     }
@@ -140,6 +164,8 @@ struct NotesTab: View {
     @ObservedObject var store = Store.shared
     var body: some View {
         TextEditor(text: $store.s.notes)
+            .simultaneousGesture(TapGesture().onEnded { NotchState.shared.takeKeys() })
+            .accessibilityLabel(tr("Заметки"))
             .font(.system(size: 14)).scrollContentBackground(.hidden).padding(8)
             .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Look.slate.opacity(0.6)))
             .overlay(alignment: .topLeading) {
@@ -149,8 +175,9 @@ struct NotesTab: View {
 }
 
 struct ClipsTab: View {
+    @ThemePalette private var palette
     @ObservedObject var clips = ClipStore.shared
-    @State private var copied: UUID?
+    @ViewState private var copied: UUID?
     var body: some View {
         if clips.items.isEmpty {
             Text(tr("Скопируй что-нибудь, и оно появится здесь")).font(.system(size: 15)).foregroundStyle(Look.fog)
@@ -164,7 +191,7 @@ struct ClipsTab: View {
                         } label: {
                             VStack(alignment: .leading, spacing: 6) {
                                 ClipPreview(clip: c, lines: 4).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                                Text(copied == c.id ? tr("Скопировано") : c.app).font(.system(size: 11)).foregroundStyle(copied == c.id ? Look.pearl : Look.fog).lineLimit(1)
+                                Text(copied == c.id ? tr("Скопировано") : c.app).font(.system(size: 11)).foregroundStyle(copied == c.id ? palette[.selection].mark : Look.fog).lineLimit(1)
                             }
                             .padding(10).frame(width: 150, height: 124)
                             .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Look.slate.opacity(0.6)))

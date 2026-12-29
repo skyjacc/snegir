@@ -6,7 +6,8 @@ import Carbon.HIToolbox
 import SwiftUI
 
 final class ClipPanelState: ObservableObject {
-    @Published var query = "" { didSet { selectFirst() } }
+    @Published var query = "" { didSet { if query != oldValue { filtersChanged() } } }
+    @Published var pinnedOnly = false { didSet { if pinnedOnly != oldValue { filtersChanged() } } }
     @Published var kind: ClipKind? { didSet { selectFirst() } }
     /// Follow an explicit choice through new copies, OCR results and pin changes.
     /// The initial row stays unbound so a just-finished copy appears first on open.
@@ -29,6 +30,7 @@ final class ClipPanelState: ObservableObject {
     @Published private var preparation: BlockOperation?
     var preparing: Bool { preparation != nil }
     @Published var opened = 0
+    @Published var acceptsPaste = true
     @Published var presented = true
     @Published private(set) var scrollRequest = 0
 
@@ -50,6 +52,41 @@ final class ClipPanelState: ObservableObject {
 
     var selected: Clip? { source == nil && list.indices.contains(index) ? list[index] : nil }
 
+    @discardableResult
+    func select(_ id: UUID) -> Bool {
+        guard presented, source == nil, let row = list.firstIndex(where: { $0.id == id }) else { return false }
+        index = row
+        return true
+    }
+
+    func cycleKind(_ step: Int) {
+        guard source == nil else { return }
+        let options: [ClipKind?] = [nil] + ClipKind.allCases
+        let next = (options.firstIndex(of: kind) ?? 0) + step % options.count
+        kind = options[(next + options.count) % options.count]
+    }
+
+    func clearFilters() {
+        if kind != nil { kind = nil }
+        if pinnedOnly { pinnedOnly = false }
+        if !query.isEmpty { query = "" }
+        selectFirst()
+    }
+
+    func transformSelected() {
+        guard let clip = selected, !clip.readable.isEmpty else { return }
+        source = clip
+        selectFirst()
+    }
+
+    func removeSelected() {
+        guard let clip = selected else { return }
+        let previousIndex = index
+        ClipStore.shared.delete(clip)
+        index = max(0, min(previousIndex, count - 1))
+        scrollRequest += 1
+    }
+
     func togglePin() {
         guard let current = selected else { return }
         ClipStore.shared.pin(current)
@@ -58,7 +95,21 @@ final class ClipPanelState: ObservableObject {
     }
 
     // Every part of the window asks for these, several times for one letter, so they are worked out once.
-    private struct Question: Equatable { var version: Int, query: String, language: String }
+    private struct Question: Equatable {
+        let version: Int, query: String, language: String, pinnedOnly: Bool
+    }
+    private var question: Question {
+        Question(version: ClipStore.shared.version, query: query, language: Language.current, pinnedOnly: pinnedOnly)
+    }
+    private var search: BlockOperation?
+    var searching: Bool { search != nil }
+    private static let searches: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "app.snegir.search"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = 1
+        return queue
+    }()
     private var asked: Question?, found: [Clip] = []
     private var groups: [ClipKind: [Clip]] = [:]
     private static let conversion: OperationQueue = {
@@ -69,15 +120,64 @@ final class ClipPanelState: ObservableObject {
         return queue
     }()
 
+    /// SwiftUI may coalesce several edits before the next layout. A cancelled
+    /// search must not leave its question cached behind an empty result.
+    private func cancelSearch() {
+        search?.cancel()
+        search = nil
+        asked = nil
+    }
+
+    private func filtersChanged() {
+        if search != nil { cancelSearch() }
+        selectFirst()
+    }
+
     var list: [Clip] { matches(kind) }
     func matches(_ filter: ClipKind?) -> [Clip] {
-        let q = Question(version: ClipStore.shared.version, query: query, language: Language.current)
+        let q = question
         if q != asked {
-            found = ClipStore.filter(ClipStore.shared.items, query: query, kind: nil)
-            groups = Dictionary(grouping: found, by: \.kind)
+            cancelSearch()
             asked = q
+            let items = ClipStore.shared.items
+            if !q.query.isEmpty && Self.needsWorker(items, pinnedOnly: q.pinnedOnly) {
+                // Clear selection before dispatch. Return or a click must never paste stale results.
+                accept([])
+                let job = BlockOperation()
+                job.addExecutionBlock { [weak self, weak job] in
+                    guard let job, !job.isCancelled else { return }
+                    let result = ClipStore.filter(items, query: q.query, kind: nil, pinnedOnly: q.pinnedOnly, job: job)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, !job.isCancelled, self.search === job else { return }
+                        guard self.question == q else { self.cancelSearch(); return }
+                        self.objectWillChange.send()
+                        self.accept(result)
+                        self.search = nil
+                        self.scrollRequest += 1
+                    }
+                }
+                search = job
+                Self.searches.addOperation(job)
+            } else {
+                accept(ClipStore.filter(items, query: q.query, kind: nil, pinnedOnly: q.pinnedOnly))
+            }
         }
         return filter.map { groups[$0] ?? [] } ?? found
+    }
+
+    private func accept(_ results: [Clip]) {
+        found = results
+        groups = Dictionary(grouping: results, by: \.kind)
+    }
+
+    private static func needsWorker(_ items: [Clip], pinnedOnly: Bool) -> Bool {
+        var bytes = 0
+        for clip in items where !pinnedOnly || clip.pinned {
+            bytes += clip.readable.utf8.count + clip.app.utf8.count
+            for path in clip.paths { bytes += path.utf8.count }
+            if bytes >= 800_000 { return true }
+        }
+        return false
     }
 
     private static func changes(_ text: String, job: Operation? = nil) -> [(Transform, String)] {
@@ -113,7 +213,10 @@ final class ClipPanelState: ObservableObject {
 
     /// A closed window is still laid out with every copy. With a search left in it, it would search again each time.
     func reset() {
+        cancelSearch()
+        accept([])
         if !query.isEmpty { query = "" }
+        if pinnedOnly { pinnedOnly = false }
         if kind != nil { kind = nil }
         if source != nil { source = nil }
         if selection.row != 0 || selection.id != nil { selection = Selection() }
@@ -126,6 +229,14 @@ final class ClipPanel: NSObject, NSWindowDelegate {
     let state = ClipPanelState()
     private var panel: Panel?
     private var monitor: Any?
+    private var target: pid_t?
+
+    static let size = CGSize(width: 848, height: 528)
+    static func frame(in visible: CGRect) -> CGRect {
+        let w = min(visible.width, size.width), h = min(visible.height, size.height)
+        let y = min(visible.maxY - h, visible.midY - h / 2 + visible.height * 0.06)
+        return CGRect(x: visible.midX - w / 2, y: max(visible.minY, y), width: w, height: h)
+    }
 
     var ready: Bool { panel != nil }
     var visible: Bool { panel?.isVisible == true }
@@ -148,7 +259,7 @@ final class ClipPanel: NSObject, NSWindowDelegate {
 
     private func make() {
         state.presented = false
-        let p = Panel(contentRect: CGRect(x: 0, y: 0, width: 760, height: 480), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let p = Panel(contentRect: CGRect(origin: .zero, size: Self.size), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = true
@@ -158,19 +269,24 @@ final class ClipPanel: NSObject, NSWindowDelegate {
         p.acceptsMouseMovedEvents = true
         p.isReleasedWhenClosed = false
         p.delegate = self
-        p.contentView = NSHostingView(rootView: ClipPanelView(state: state, choose: { [weak self] in self?.choose() }))
+        p.contentView = NSHostingView(rootView: ClipPanelView(state: state, choose: { [weak self] in self?.choose() },
+            copyOnly: { [weak self] in self?.choose(copyOnly: true) }, plain: { [weak self] in self?.choose(plain: true) },
+            dismiss: { [weak self] in self?.close() }))
         panel = p
     }
 
     func open() {
         guard Store.shared.s.clipboard else { return }
         Journal.step("the clipboard opens")
+        AppDelegate.shared?.ensureEditMenu()
         if panel == nil { make() }
         ClipStore.shared.poll()
+        target = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        state.acceptsPaste = target != nil && target != getpid()
         state.reset(); state.presented = true; state.opened += 1
         let mouse = NSEvent.mouseLocation
         if let v = (NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main)?.visibleFrame {
-            panel?.setFrameOrigin(CGPoint(x: v.midX - 380, y: v.midY - 480 / 2 + v.height * 0.08))
+            panel?.setFrame(Self.frame(in: v), display: false)
         }
         panel?.makeKeyAndOrderFront(nil)
         if monitor == nil {
@@ -184,28 +300,33 @@ final class ClipPanel: NSObject, NSWindowDelegate {
     func close() {
         if let m = monitor { NSEvent.removeMonitor(m); monitor = nil }
         state.presented = false
+        target = nil
         panel?.orderOut(nil)
         state.reset()
     }
 
     func windowDidResignKey(_ n: Notification) { close() }
 
-    private func key(_ e: NSEvent) -> Bool {
+    func key(_ e: NSEvent) -> Bool {
         let mods = e.modifierFlags.intersection([.command, .control, .option, .shift])
         let cmd = mods == .command, code = Int(e.keyCode)
         // Only bare ⌘digits select history. The screenshot and global shortcuts belong to macOS.
+        if mods == [.command, .shift], code == kVK_ANSI_P, state.source == nil {
+            state.pinnedOnly.toggle()
+            return true
+        }
         guard mods.isEmpty || cmd || mods == .shift else { return false }
-        let current = state.selected
         switch code {
         case kVK_Escape: if state.source != nil { state.source = nil; state.selectFirst() } else { close() }
         case kVK_DownArrow where mods.isEmpty: state.move(1)
         case kVK_UpArrow where mods.isEmpty: state.move(-1)
         case kVK_Return, kVK_ANSI_KeypadEnter:
-            guard !cmd else { return false }
-            choose(plain: mods == .shift)
-        case kVK_ANSI_K where cmd: if let c = current, !c.readable.isEmpty { state.source = c; state.selectFirst() }
+            choose(plain: mods == .shift, copyOnly: cmd)
+        case kVK_ANSI_LeftBracket where cmd: state.cycleKind(-1)
+        case kVK_ANSI_RightBracket where cmd: state.cycleKind(1)
+        case kVK_ANSI_K where cmd: state.transformSelected()
         case kVK_ANSI_P where cmd: state.togglePin()
-        case kVK_Delete where cmd: if let c = current { ClipStore.shared.delete(c); state.index = max(0, min(state.index, state.count - 1)) }
+        case kVK_Delete where cmd: state.removeSelected()
         default:
             let digits = [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9]
             if cmd, let i = digits.firstIndex(of: code), i < state.count { state.index = i; choose(); return true }
@@ -218,7 +339,7 @@ final class ClipPanel: NSObject, NSWindowDelegate {
         return true
     }
 
-    func choose(plain: Bool = false) {
+    func choose(plain: Bool = false, copyOnly: Bool = false) {
         if let source = state.source {
             guard state.transforms.indices.contains(state.index) else { return }
             guard ClipStore.shared.copy(source, text: state.transforms[state.index].1) else { return }
@@ -229,12 +350,13 @@ final class ClipPanel: NSObject, NSWindowDelegate {
             guard ClipStore.shared.copy(c, plain: plain, text: plain && c.kind == .image ? c.readable : nil) else { return }
         }
         let change = ClipStore.shared.board.changeCount
-        let target = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let originalTarget = target
         close()
         // Without Accessibility the copy is ready and ⌘V does the rest.
-        guard AXIsProcessTrusted(), let target else { return }
+        guard !copyOnly, state.acceptsPaste, Access.shared.control.canPaste,
+              let target = originalTarget, target != getpid() else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) { [weak self] in
-            guard let self, !self.visible, Store.shared.s.clipboard, AXIsProcessTrusted(),
+            guard let self, !self.visible, Store.shared.s.clipboard, ControlAccess.current.canPaste,
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == target,
                   ClipStore.shared.board.changeCount == change else { return }
             Keys.press(kVK_ANSI_V, .maskCommand)
